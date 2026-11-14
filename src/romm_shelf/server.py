@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from romm_shelf import bios, emulators, media, mods, packs, patches, player, sleep, slots, steam
+from romm_shelf import bios, emulators, media, mods, packs, patches, player, proctree, sleep, slots, steam
 from romm_shelf import update as updater
 from romm_shelf.adapters import DiscReader, load_adapters
 from romm_shelf.auth import Session, load_session
@@ -379,6 +379,21 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
         threading.Thread(target=work, daemon=True).start()
         return {"synced": "queued"}
 
+    # `play` names itself before the game starts. Steam's "Exit game" can kill `play` before
+    # it pushes (proctree.py), so this service, outside Steam's tree, pushes once the game and
+    # everything it started have exited. After a normal exit `play` has pushed already, and
+    # this finds nothing to do.
+    @app.post("/api/hook/playing", status_code=202)
+    def playing(rom_id: int, pid: int):
+        def work():
+            proctree.wait(pid)
+            try:
+                shelf.sync([rom_id], "game-end")
+            except Exception as e:  # offline: the background sync pushes it later
+                logger.warning("game-end sync of {}: {}", rom_id, e)
+        threading.Thread(target=work, daemon=True).start()
+        return {"watching": pid}
+
     def entry(rom: Rom, lib: Library) -> dict:
         local = lib.local.get(rom.id)
         # A game with no emulator (a native Linux/Proton game) has no per-game settings dialog.
@@ -701,7 +716,7 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
             raise HTTPException(404, "not on this device")
         return {"moved_to_backup": [str(dest) for _, dest in moved]}
 
-    # Updates (design.md § Distribution): the AppImage release (`romm-shelf update`) and the
+    # Updates (design.md § Distribution): the romm-shelf release (`romm-shelf update`) and the
     # emulator packs (`romm-shelf packs`). Checking reads the release manifest; each action is an
     # Activity job, so a controller can watch it and keep using the shelf.
     @app.get("/api/updates")
@@ -741,38 +756,28 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
         return ref
 
     @app.post("/api/update", status_code=202)
-    def update_appimage():
+    def update_core():
         try:
-            dest = updater.installed_path()
+            updater.tool_env()
         except updater.UpdateError as e:
             raise HTTPException(409, str(e))
         if job := shelf.running("update", None):
             return job
-        job = shelf.start_job("update", "romm-shelf AppImage", unit="bytes")
+        job = shelf.start_job("update", "romm-shelf", unit="bytes")
 
         def work():
             try:
                 release = updater.remote()
                 job["current"] = f"downloading {release.version}"
-                updater.download(release, dest,
-                                 progress=lambda done, total: job.update(done=done, total=total))
+                updater.install(release, progress=lambda done, total: job.update(done=done, total=total))
                 job["current"] = None
                 shelf.end_job(job)
             except Exception as e:
-                logger.error("AppImage update: {}", e)
+                logger.error("update: {}", e)
                 shelf.end_job(job, str(e) or type(e).__name__)
 
         threading.Thread(target=work, daemon=True).start()
         return job
-
-    @app.post("/api/update/rollback")
-    def rollback_appimage():
-        try:
-            dest = updater.installed_path()
-            updater.rollback(dest)
-        except updater.UpdateError as e:
-            raise HTTPException(409, str(e))
-        return {"rolled_back": str(dest)}
 
     @app.post("/api/packs/{name}/install", status_code=202)
     def pack_install(name: str):

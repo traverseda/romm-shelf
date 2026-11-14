@@ -82,7 +82,7 @@ class ProtonGame:
 
 
 def _tool_dir() -> Path | None:
-    """The core AppImage's tools, else the all-in-one bundle's (design.md § Distribution)."""
+    """The tools pack's (or a checkout's) tools, else the all-in-one bundle's (design.md § Distribution)."""
     from romm_shelf import packs
     if tools := packs.tools_dir():
         return tools
@@ -113,7 +113,7 @@ def tool(name: str) -> Path:
         return bundled / name
     found = shutil.which(name)
     if not found:
-        raise FileNotFoundError(f"{name} isn't bundled and isn't on PATH")
+        raise FileNotFoundError(f"{name} isn't on PATH; `romm-shelf packs install tools` provides it")
     return Path(found)
 
 

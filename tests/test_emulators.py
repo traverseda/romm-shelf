@@ -737,7 +737,7 @@ def test_first_run_copies_the_default_and_asks_for_the_patch(home, layout, bundl
     assert plan.patches == ("retroarch",)
     ra = bundle / "retroarch"
     assert plan.program == ra / "bin/retroarch"
-    assert plan.args == ("--config", str(config), "--appendconfig", str(tmp_path / "run/retroarch-bundle.cfg"),
+    assert plan.args == ("--verbose", "--config", str(config), "--appendconfig", str(tmp_path / "run/retroarch-bundle.cfg"),
                          "--libretro", str(ra / "cores/mesen_libretro.so"), "--fullscreen", str(rom.path))
     # RetroArch's default folders go next to its config, never ~/.config/retroarch.
     assert plan.env["XDG_CONFIG_HOME"] == str(home / "emulators")

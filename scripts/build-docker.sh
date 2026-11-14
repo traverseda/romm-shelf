@@ -4,7 +4,7 @@
 #
 # It builds the wheel and stages it in dist/docker-context with the container
 # entrypoint. Emulators are not baked in: the entrypoint installs the same GHCR
-# packs the AppImage uses, named by ROMM_SHELF_PACKS_AUTO.
+# packs a desktop install uses, named by ROMM_SHELF_PACKS_AUTO.
 #
 #   scripts/build-docker.sh --plan        print the commands and inputs
 #   scripts/build-docker.sh              build romm-shelf-webstation:<version>

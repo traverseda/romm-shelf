@@ -246,8 +246,9 @@ def test_installed_bundle_and_bwrap(tmp_path, fake):
                       {}, Path("/games"), {})
         wrapped = packs.wrap(run, nix_root, bwrap_path=tmp_path / "bwrap")
         assert wrapped.program == tmp_path / "bwrap"
-        assert wrapped.args[:6] == ("--dev-bind", "/", "/", "--die-with-parent", "--bind", str(nix_root))
-        assert wrapped.args[7:] == ("--chdir", "/games", "--", str(run.program), *run.args)
+        # No --die-with-parent: the emulator must outlive a `play` that Steam kills (proctree.py)
+        assert wrapped.args[:5] == ("--dev-bind", "/", "/", "--bind", str(nix_root))
+        assert wrapped.args[6:] ==("--chdir", "/games", "--", str(run.program), *run.args)
     finally:
         monkeypatch.undo()
 

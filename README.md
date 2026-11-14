@@ -13,6 +13,19 @@ A controller-driven [RomM](https://romm.app) client for [RetroDECK](https://retr
 
 Requires RomM 5.4 or later, which added the device sync protocol fields romm-shelf uses.
 
+## Install
+
+On a Steam Deck (Desktop Mode) or any x86_64 Linux, with [uv](https://docs.astral.sh/uv/)
+(`curl -LsSf https://astral.sh/uv/install.sh | sh` if you don't have it):
+
+```bash
+uv tool install https://github.com/traverseda/romm-shelf/releases/download/v<version>/romm_shelf-<version>-py3-none-any.whl
+romm-shelf login https://your-romm.example
+romm-shelf packs install retroarch
+```
+
+`romm-shelf update` installs newer releases the same way.
+
 ## Patches: customise anything
 
 Every change romm-shelf makes to the system is a **patch**: an ordinary Ansible playbook. Patches are how you customise things in depth: an emulator's settings, a shader for one game, a fix that only one game needs. The workflow we want to support is asking an AI agent for the change you want ("give Contra a curved CRT look", "map Mesen's rewind to L2"). The agent writes the playbook, you read its plan, and you apply it.

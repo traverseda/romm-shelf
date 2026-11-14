@@ -4,7 +4,7 @@
 #   scripts/build-emulators.sh --plan   print the commands and inputs
 #   scripts/build-emulators.sh          build .#emulators
 #
-# This is the bundle the Nix package and a checkout use. The AppImage and the
+# This is the bundle the Nix package and a checkout use. Desktop installs and the
 # streaming image use the per-emulator packs instead (scripts/build-packs.sh).
 
 source "$(dirname -- "$0")/lib.sh"

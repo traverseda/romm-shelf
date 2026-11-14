@@ -10,7 +10,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = [
     ROOT / "scripts" / "lib.sh",
-    ROOT / "scripts" / "build-appimage.sh",
     ROOT / "scripts" / "build-emulators.sh",
     ROOT / "scripts" / "build-packs.sh",
     ROOT / "scripts" / "publish-packs.sh",
@@ -45,7 +44,6 @@ def test_release_plan_writes_nothing(tmp_path):
 
     assert "Release plan (changes nothing)" in result.stdout
     assert "scripts/build-packs.sh --plan" in result.stdout
-    assert "scripts/build-appimage.sh --plan" in result.stdout
     assert "latest.json" in result.stdout
     assert list(tmp_path.iterdir()) == []
 

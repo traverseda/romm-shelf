@@ -2,10 +2,6 @@
   description = "romm-shelf: a controller-driven RomM client for RetroDECK";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.nix-appimage = {
-    url = "github:ralismark/nix-appimage";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
   # GL and Vulkan for the Nix-built emulators on any host (design.md § Bundled emulators). It
   # follows our nixpkgs, so its Mesa and the emulators share one glibc.
   inputs.nixgl = {
@@ -13,7 +9,7 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = { self, nixpkgs, nix-appimage, nixgl }:
+  outputs = { self, nixpkgs, nixgl }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -30,7 +26,7 @@
       py = pkgs.python313Packages;
       project = (builtins.fromTOML (builtins.readFile ./pyproject.toml)).project;
       emulators = pkgs.callPackage ./packaging/emulators.nix { };
-      # One OCI image per emulator, for the AppImage and the streaming image. Each is a single
+      # One OCI image per emulator, for a desktop install and the streaming image. Each is a single
       # component of the same bundle code, so the two routes cannot drift apart. `import` rather
       # than `callPackage`: the result is an attrset, and callPackage would add override hooks to
       # it and turn them into bogus package outputs.
@@ -42,8 +38,8 @@
       };
 
       # The host tools a native/Proton game needs outside the emulator bundle (design.md § Native
-      # games, § Windows games). The AppImage carries its own static copies; a checkout and the Nix
-      # package use these, and `nix develop` roots them at result-tools so a Steam shortcut run
+      # games, § Windows games). A uv install gets static copies from the tools pack; a checkout and
+      # the Nix package use these, and `nix develop` roots them at result-tools so a Steam shortcut run
       # without the shell's environment still finds them.
       nativeTools = pkgs.symlinkJoin {
         name = "romm-shelf-native-tools";
@@ -95,20 +91,9 @@
         inherit romm-shelf emulators;
         native-tools = nativeTools;
         default = romm-shelf;
-        # One file for the Deck (design.md § Distribution): a small no-chroot core. Emulators are
-        # pulled from GHCR packs, not baked in. The fat nix-appimage build stays as a fallback while
-        # the pack path is proven on the Deck.
-        appimage = pkgs.callPackage ./packaging/appimage.nix {
-          inherit romm-shelf;
-          lockFile = ./uv.lock;
-        };
-        appimage-fat = nix-appimage.lib.${system}.mkAppImage {
-          program = lib.getExe romm-shelf;
-          name = "romm-shelf-${romm-shelf.version}-x86_64.AppImage";
-        };
       } // lib.mapAttrs' (name: image: lib.nameValuePair "pack-${name}" image) packs;
       # For testing from the working tree: `nix develop -c uv run romm-shelf serve --ui` runs the
-      # source as it stands, with the same bundled emulators the package and AppImage carry.
+      # source as it stands, with the same bundled emulators the package carries.
       devShells.${system}.default = pkgs.mkShell {
         packages = [ pkgs.uv pkgs.python313 nativeTools ];
         ROMM_SHELF_EMULATORS = "${emulators}";

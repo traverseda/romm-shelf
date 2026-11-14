@@ -13,7 +13,8 @@
 - `uv run pytest` — run all tests. `uv run pytest -k test_name` for a subset.
 - `uv run pytest -m live` — run live tests against a real RomM (`ROMM_SHELF_TEST_URL` required; most tests skip).
 - `uv run romm-shelf <command>` — CLI entry point.
-- `nix build .#appimage` — the AppImage for the Deck (`result/romm-shelf-<version>-x86_64.AppImage`); runs the tests first. Nix only sees files git tracks, so use `nix build path:.#appimage` while new files are uncommitted.
+- `uv build --wheel` — the wheel the Deck installs (`uv tool install dist/romm_shelf-<version>-py3-none-any.whl`). Releases publish it; `romm-shelf update` reinstalls it with uv.
+- `nix build .#pack-<name>` — an emulator or tools pack image. Nix only sees files git tracks, so use `nix build path:.#pack-<name>` while new files are uncommitted.
 - `uv run python _make_screenshot.py` — start mock server + Playwright screenshot for README.
 - No lint, typecheck, or formatter config. Code ships as-is.
 

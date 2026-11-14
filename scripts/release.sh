@@ -12,7 +12,6 @@
 #   ROMM_SHELF_PACKS        space-separated pack names (default: every bundled emulator)
 #   ROMM_SHELF_PACK_OWNER   GHCR owner (default GITHUB_REPOSITORY_OWNER, else traverseda)
 #   ROMM_SHELF_REPO_URL     release URL base (default https://github.com/<owner>/romm-shelf)
-#   APPIMAGE_BUILDER        appimage (default) or appimage-fat
 #   DIST_DIR                output directory (default <repo>/dist)
 
 source "$(dirname -- "$0")/lib.sh"
@@ -33,7 +32,6 @@ while (( $# )); do
   shift
 done
 
-APPIMAGE=$DIST_DIR/romm-shelf-$VERSION-x86_64.AppImage
 WHEEL=$DIST_DIR/romm_shelf-$VERSION-py3-none-any.whl
 SDIST=$DIST_DIR/romm_shelf-$VERSION.tar.gz
 LATEST=$DIST_DIR/latest.json
@@ -61,8 +59,7 @@ Release plan (changes nothing)
   repo:      $REPO_URL
   pack owner:$OWNER
   packs:     $PACK_NAMES
-  artifacts: $APPIMAGE
-             $WHEEL
+  artifacts: $WHEEL
              $SDIST
              $SUMS
              $LATEST
@@ -70,20 +67,17 @@ Steps:
 EOF
   run scripts/test.sh --plan
   run scripts/build-wheel.sh --plan
-  run scripts/build-appimage.sh --plan
   run scripts/build-packs.sh --plan
   plan_note "  + skopeo inspect docker-archive:dist/romm-shelf-pack-<name>.tar.gz (digests and labels)"
-  plan_note "  + sha256sum the AppImage, wheel and sdist > $SUMS"
-  plan_note "  + write $LATEST with the AppImage and every pack digest"
+  plan_note "  + sha256sum the wheel and sdist > $SUMS"
+  plan_note "  + write $LATEST with the version and every pack digest"
   exit 0
 fi
 
 run scripts/test.sh
 run scripts/build-wheel.sh
-run scripts/build-appimage.sh
 run scripts/build-packs.sh
 
-[ -f "$APPIMAGE" ] || die "no AppImage at $APPIMAGE"
 [ -f "$WHEEL" ] || die "no wheel at $WHEEL"
 [ -f "$SDIST" ] || die "no sdist at $SDIST"
 
@@ -107,27 +101,21 @@ for name in $PACK_NAMES; do
     <<<"$packs_json")
 done
 
-appimage_sha=$(sha256sum "$APPIMAGE" | cut -d' ' -f1)
-appimage_size=$(stat -c%s "$APPIMAGE")
 released_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 jq -n \
   --arg version "$VERSION" \
-  --arg url "$REPO_URL/releases/download/$TAG/$(basename "$APPIMAGE")" \
-  --arg sha256 "$appimage_sha" \
-  --argjson size "$appimage_size" \
   --argjson packs "$packs_json" \
   --arg released_at "$released_at" \
   '{version: $version,
-    appimage: {url: $url, sha256: $sha256, size: $size},
     packs: $packs,
     released_at: $released_at}' > "$LATEST"
 
 (
   cd "$DIST_DIR"
-  sha256sum "$(basename "$APPIMAGE")" "$(basename "$WHEEL")" "$(basename "$SDIST")" > "$SUMS"
+  sha256sum "$(basename "$WHEEL")" "$(basename "$SDIST")" > "$SUMS"
 )
 
 printf 'release artifacts for %s:\n' "$VERSION"
-printf '  %s\n' "$APPIMAGE" "$WHEEL" "$SDIST" "$SUMS" "$LATEST"
+printf '  %s\n' "$WHEEL" "$SDIST" "$SUMS" "$LATEST"
 printf 'packs: %s\n' "$PACK_NAMES"

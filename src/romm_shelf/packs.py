@@ -1,6 +1,6 @@
 """Bundled emulator packs (notes-ghcr-emulator-packs.md).
 
-The core AppImage carries no emulators. Each emulator is published as an OCI image on GHCR, whose
+romm-shelf itself carries no emulators. Each emulator is published as an OCI image on GHCR, whose
 layers are Nix store paths; this module pulls them into a shared, rebuildable cache and points the
 emulator at it.
 
@@ -654,19 +654,18 @@ def installed_component(name: str, root: Path | str | None = None) -> Path | Non
 
 
 def bwrap() -> Path:
-    """A static bwrap: the one the core AppImage carries, an override, or a host's."""
+    """bwrap: an override, the host's (SteamOS has one), or the tools pack's static copy."""
     if override := os.environ.get(BWRAP_ENV):
         path = Path(override)
         if path.is_file():
             return path
         raise FileNotFoundError(f"{BWRAP_ENV} is not a file: {path}")
-    if appdir := os.environ.get("APPDIR"):
-        path = Path(appdir) / "bin/bwrap"
-        if path.is_file():
-            return path
     if found := shutil.which("bwrap"):
         return Path(found)
-    raise FileNotFoundError("no bwrap: use the AppImage, set ROMM_SHELF_BWRAP, or install bubblewrap")
+    if (tools := tools_dir()) and (tools / "bwrap").is_file():
+        return tools / "bwrap"
+    raise FileNotFoundError("no bwrap: install bubblewrap, `romm-shelf packs install tools`, "
+                            "or set ROMM_SHELF_BWRAP")
 
 
 def wrap(run: RunPlan, nix_root: Path, bwrap_path: Path | None = None) -> RunPlan:
@@ -674,19 +673,24 @@ def wrap(run: RunPlan, nix_root: Path, bwrap_path: Path | None = None) -> RunPla
 
     `--dev-bind / /` keeps the host's root, devices, GPU, audio and Steam's environment visible.
     The pack's store overlays any /nix the host has, so the emulator's absolute store paths resolve.
+    No `--die-with-parent`: the emulator must never be killed for `play` dying first. Steam's
+    "Exit game" asks the emulator itself to stop, and it needs that time to write its state.
     """
     program = bwrap_path or bwrap()
-    args = ("--dev-bind", "/", "/", "--die-with-parent", "--bind", str(nix_root), "/nix",
+    args = ("--dev-bind", "/", "/", "--bind", str(nix_root), "/nix",
             "--chdir", str(run.cwd), "--", str(run.program), *run.args)
     return replace(run, program=program, args=args)
 
 
 def tools_dir() -> Path | None:
-    """The tools (bwrap, squashfuse, ...): ROMM_SHELF_TOOLS, else a checkout's result-tools."""
+    """The tools (bwrap, squashfuse, ...): ROMM_SHELF_TOOLS, a checkout's result-tools, else the
+    tools pack."""
     if value := os.environ.get(TOOLS_ENV):
         path = Path(value)
         if path.is_dir():
             return path
     if CHECKOUT_TOOLS.is_dir():
         return CHECKOUT_TOOLS / "bin"
+    if (pack := installed_component("tools")) and (pack / "bin").is_dir():
+        return pack / "bin"
     return None

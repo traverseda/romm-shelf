@@ -222,12 +222,12 @@ def test_a_cover_in_a_format_steam_cant_read_is_skipped(steam_home, monkeypatch)
 
 # Which games are in Steam (design.md § Steam entries)
 
-UI = {"appid": 5, "AppName": "RomM Shelf", "Exe": '"/apps/romm-shelf.AppImage"', "LaunchOptions": "ui",
+UI = {"appid": 5, "AppName": "RomM Shelf", "Exe": '"/apps/romm-shelf"', "LaunchOptions": "ui",
       "ShortcutPath": "/home/deck/.local/share/applications/romm-shelf.desktop"}
 
 
 def game_entry(appid: int, rom: int, name: str) -> dict:
-    return {"appid": appid, "AppName": name, "Exe": '"/apps/romm-shelf.AppImage"', "LaunchOptions": f"play {rom}",
+    return {"appid": appid, "AppName": name, "Exe": '"/apps/romm-shelf"', "LaunchOptions": f"play {rom}",
             "ShortcutPath": f"/home/deck/.local/share/applications/romm-shelf-{rom}.desktop"}
 
 
@@ -236,6 +236,7 @@ def steam_home(tmp_path, monkeypatch):
     monkeypatch.setattr(steam, "STEAM_ROOTS", (tmp_path,))
     monkeypatch.setattr(steam, "APPLICATIONS", tmp_path / "applications")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(steam, "program", lambda: "/apps/romm-shelf")  # what the entries run
     return tmp_path
 
 
@@ -287,6 +288,32 @@ def test_renaming_changes_only_the_title(steam_home):
     assert data["1"]["appid"] == 13
     assert data["1"]["LaunchOptions"] == "play 3"
     assert steam.plan(games((3, "Kept - mesen - deck", True))) == []
+
+
+def test_entries_of_an_old_install_are_pointed_at_this_one(steam_home):
+    old = '"/home/deck/Applications/romm-shelf.AppImage"'
+    path = shortcut_file(steam_home, {"0": {**UI, "Exe": old},
+                                      "1": {**game_entry(13, 3, "Kept - mesen - deck"), "Exe": old}})
+    plan = steam.plan(games((3, "Kept - mesen - deck", True)))
+    assert sorted((c.action, c.rom_id) for c in plan) == [("repoint", 0), ("repoint", 3)]
+
+    steam.execute(plan)
+
+    data = steam.read(path)["shortcuts"]
+    for entry, appid, options in ((data["0"], 5, "ui"), (data["1"], 13, "play 3")):
+        assert entry["Exe"] == '"/apps/romm-shelf"' and entry["StartDir"] == "/apps/"
+        assert entry["appid"] == appid and entry["LaunchOptions"] == options  # artwork and playtime stay
+    assert steam.plan(games((3, "Kept - mesen - deck", True))) == []
+
+
+def test_the_ui_entry_is_found_with_steams_quoted_launch_options(steam_home):
+    shortcut_file(steam_home, {"0": {**UI, "Exe": '"/old/romm-shelf"', "LaunchOptions": '"ui"'}})
+    assert [(c.action, c.rom_id) for c in steam.plan([])] == [("repoint", 0)]
+
+
+def test_one_games_plan_leaves_the_ui_entry_alone(steam_home):
+    shortcut_file(steam_home, {"0": {**UI, "Exe": '"/old/romm-shelf"'}})
+    assert [c.action for c in steam.plan(games((3, "Kept", True)), only={3})] == ["add"]
 
 
 def test_the_plan_removes_uninstalled_unwanted_and_duplicate_entries_and_adds_missing(steam_home):

@@ -17,6 +17,7 @@ from romm_shelf import __version__
 from romm_shelf.adapters import DiscReader, load_adapters
 from romm_shelf.auth import device_login, load_session, save_credentials
 from romm_shelf.config import Settings, play_log, program
+from romm_shelf.emulators import runtime_dir
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom, match, name_matches, recall, remember, scan_local
 from romm_shelf.romm import Rom
@@ -71,33 +72,31 @@ def status():
 def update(
     check: Annotated[bool, typer.Option("--check", help="Print installed and available versions")] = False,
     plan: Annotated[bool, typer.Option("--plan", help="Print the download; change nothing")] = False,
-    yes: Annotated[bool, typer.Option("--yes", help="Download, verify and replace the AppImage")] = False,
-    rollback: Annotated[bool, typer.Option("--rollback", help="Swap back to the previous AppImage")] = False,
+    yes: Annotated[bool, typer.Option("--yes", help="Download, verify and install the release")] = False,
+    version: Annotated[str | None, typer.Option("--version", help="Install this release instead, "
+                                                "older ones included")] = None,
 ):
-    """Update this AppImage from GitHub Releases (stable channel)."""
+    """Update from GitHub Releases (stable channel), reinstalling with `uv tool install`."""
     try:
-        dest = updater.installed_path()
-        if rollback:
-            updater.rollback(dest)
-            typer.echo(f"rolled back: {dest}")
-            return
-        release = updater.remote()
+        dest = updater.tool_env()
+        release = updater.release(version) if version else updater.remote()
         typer.echo(f"installed: {__version__}")
-        typer.echo(f"available: {release.version}")
-        if updater.is_current(release):
+        typer.echo(f"{'wanted' if version else 'available'}: {release.version}")
+        if not version and updater.is_current(release):
             typer.echo("up to date")
             return
         if check:
             return
         typer.echo(f"url:       {release.url}")
         typer.echo(f"sha256:    {release.sha256}")
-        typer.echo(f"destination: {dest}")
-        typer.echo(f"previous:  {dest}.previous (kept for --rollback)")
+        typer.echo(f"replaces:  {dest}")
+        typer.echo(f"runs:      {' '.join(updater.install_command(Path('<wheel>')))}")
         if plan or not yes:
             typer.echo("no changes; re-run with --yes")
             return
-        updater.download(release, dest)
-        typer.echo(f"updated to {release.version}")
+        updater.install(release)
+        typer.echo(f"installed {release.version}; restart the service to use it "
+                   "(systemctl --user restart romm-shelf)")
     except updater.UpdateError as e:
         raise typer.Exit(str(e))
 
@@ -416,6 +415,25 @@ def _run_plan(settings: Settings, layout, local) -> native.RunPlan:
         raise typer.BadParameter(str(e))
 
 
+def _hand_off_push(settings: Settings, rom_id: int) -> None:
+    """Ask the background service to push this game's saves once this process tree has exited.
+
+    Steam's "Exit game" signals everything it started and SIGKILLs what's left soon after, so the
+    push after the game can't rely on this process (proctree.py). Without the service, `play`'s
+    own push is all there is."""
+    import httpx
+
+    url = f"http://127.0.0.1:{settings.port}/api/hook/playing"
+    try:
+        res = httpx.post(url, params={"rom_id": rom_id, "pid": os.getpid()}, timeout=2)
+        if res.is_success:
+            logger.debug("play {}: background service pushes the saves after the game", rom_id)
+        else:
+            logger.warning("background service can't watch the game ({}): only play pushes", res.status_code)
+    except httpx.HTTPError:
+        logger.warning("background service not running: only play pushes the saves")
+
+
 @app.command()
 def play(
     rom_id: int,
@@ -425,7 +443,13 @@ def play(
     log = None
     sink = None
     path = None
+    lock = None
     if not plan:  # --plan changes nothing, so it writes no log either
+        try:  # before the log: a second copy mustn't truncate the running game's
+            lock = native.hold(runtime_dir() / f"play-{rom_id}.lock")
+        except native.AlreadyRunning:
+            logger.warning("play {}: already running; not starting it twice", rom_id)
+            raise typer.Exit(1)
         path = play_log(rom_id)
         log = path.open("w", buffering=1)
 
@@ -468,8 +492,11 @@ def play(
             if failed:
                 logger.error("patch {} failed: {}", patch, "; ".join(r.describe() for r in failed))
                 raise typer.Exit(f"patch {patch} failed: {'; '.join(r.describe() for r in failed)}")
+        if rom is not None:
+            _hand_off_push(settings, rom_id)
         # A Steam launch's stderr goes nowhere: keep the program's own output in the log.
-        code = native.launch(run, output=None if sys.stderr.isatty() else log)
+        code = native.launch(run, output=None if sys.stderr.isatty() else log,
+                             keep=(lock,) if lock is not None else ())
         logger.info("play {}: exit {}", rom_id, code)
         save_sync(False, "pushing saves")
         # A game set to be in Steam only while playing had a temporary entry; take it out again.
@@ -629,7 +656,7 @@ def steam_sync(
     for change, error in results:
         if error:
             typer.echo(f"# {change.action} {change.name} failed: {error}")
-    changed = any(c.action in ("remove", "rename") and not e for c, e in results)
+    changed = any(c.action in ("remove", "rename", "repoint") and not e for c, e in results)
     if changed and steam.running():
         if _restart_setting() if restart_steam is None else restart_steam:
             typer.echo(f"# restarting Steam so the changes take effect: {steam.restart_later()}")
@@ -652,7 +679,7 @@ def steam_restart(
     and a rename only appears once it restarts. Runs outside Steam (a systemd user unit), so the UI
     and games closing with Steam don't stop it."""
     found, names, _, _ = _steam_games(None)  # RomM is asked before Steam closes; afterwards only files are read
-    pending = lambda: [c for c in steam.plan(found, names) if c.action in ("remove", "rename")]
+    pending = lambda: [c for c in steam.plan(found, names) if c.action in ("remove", "rename", "repoint")]
     if plan or not now:
         typer.echo("steam -shutdown, and wait for it to close")
         for c in pending():

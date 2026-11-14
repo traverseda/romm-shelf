@@ -265,7 +265,7 @@ def add_game(rom_id: int, name: str,
     (suffix, bytes) for the library grid; it's only called when Steam has no cover yet.
     """
     desktop = desktop_file(rom_id)
-    write_desktop(desktop, game_entry(rom_id, name))  # the program's path changes when the AppImage moves
+    write_desktop(desktop, game_entry(rom_id, name))  # the program's path changes if it's reinstalled elsewhere
     hit = find(desktop, name)
     if hit:
         _add_cover(hit, fetch_cover)
@@ -307,10 +307,19 @@ class Entry:
     rom_id: int
     appid: int
     name: str
+    exe: str = ""
+    """The program it runs, quoted as Steam keeps it."""
 
 
-def entries(roots: tuple[Path, ...] | None = None) -> list[Entry]:
-    """Every game entry romm-shelf's `play` runs, in every Steam user's shortcuts.vdf, in file order."""
+def _is_ui(entry: dict) -> bool:
+    """romm-shelf's own entry, the UI (`romm-shelf ui`)."""
+    return (str(entry.get("LaunchOptions", "")).replace('"', "").strip() == "ui"  # Steam may quote it
+            and "romm-shelf" in str(entry.get("Exe", "")) + str(entry.get("ShortcutPath", "")))
+
+
+def entries(roots: tuple[Path, ...] | None = None, ui: bool = False) -> list[Entry]:
+    """Every game entry romm-shelf's `play` runs, in every Steam user's shortcuts.vdf, in file order.
+    `ui` adds the UI's own entry, with ROM id 0."""
     out = []
     for path in shortcut_files(roots):
         try:
@@ -318,9 +327,14 @@ def entries(roots: tuple[Path, ...] | None = None) -> list[Entry]:
         except (OSError, ValueError, IndexError, UnicodeError):
             continue
         for index, entry in data.get("shortcuts", {}).items():
-            if isinstance(entry, dict) and (rom := rom_of(entry)) is not None:
+            if not isinstance(entry, dict):
+                continue
+            rom = rom_of(entry)
+            if rom is None and ui and _is_ui(entry):
+                rom = 0
+            if rom is not None:
                 out.append(Entry(path, index, rom, int(entry.get("appid", 0)) & 0xFFFFFFFF,
-                                 str(entry.get("AppName", ""))))
+                                 str(entry.get("AppName", "")), str(entry.get("Exe", ""))))
     return out
 
 
@@ -363,7 +377,7 @@ def games(matched, label: Callable[[Any], str] | None = None) -> list[Game]:
 
 @dataclass
 class Change:
-    action: Literal["add", "remove", "rename"]
+    action: Literal["add", "remove", "rename", "repoint"]
     rom_id: int
     name: str
     why: str
@@ -374,6 +388,8 @@ class Change:
         where = f" (Steam app {self.entry.appid})" if self.entry else ""
         if self.action == "rename" and self.entry is not None:
             return f"rename {self.entry.name} -> {self.name}{where}"
+        if self.action == "repoint" and self.entry is not None:
+            return f"repoint {self.name}{where}: {self.entry.exe} -> {exe()}"
         return f"{self.action} {self.name}{where}: {self.why}"
 
 
@@ -381,12 +397,17 @@ def plan(games: list[Game], roms: dict[int, str] | None = None, only: set[int] |
          roots: tuple[Path, ...] | None = None) -> list[Change]:
     """What would bring Steam in line with `games` (every installed game RomM knows). An entry goes
     when its game isn't installed, when the game's setting says it only stays while playing, or
-    when it's a second entry for one game. A wanted game without one gets one. `only` limits the
-    plan to these ROMs (one game's patch). `roms` names games no longer installed."""
+    when it's a second entry for one game. A wanted game without one gets one. An entry that runs
+    another romm-shelf (an old install's path) is pointed at this one, the UI's included. `only`
+    limits the plan to these ROMs (one game's patch). `roms` names games no longer installed."""
     by_id = {g.rom_id: g for g in games}
     changes, seen = [], set()
-    for e in entries(roots):
+    for e in entries(roots, ui=only is None):
         if only is not None and e.rom_id not in only:
+            continue
+        if e.rom_id == 0:  # the UI's entry: never removed or renamed here
+            if e.exe and e.exe != exe():
+                changes.append(Change("repoint", 0, e.name, "it runs another romm-shelf", e))
             continue
         game = by_id.get(e.rom_id)
         name = e.name or (roms or {}).get(e.rom_id) or f"ROM {e.rom_id}"
@@ -399,6 +420,8 @@ def plan(games: list[Game], roms: dict[int, str] | None = None, only: set[int] |
         elif e.name != game.name:
             changes.append(Change("rename", e.rom_id, game.name,
                                   "the title names its emulator and host", e))
+        if game is not None and game.wanted and e.rom_id not in seen and e.exe and e.exe != exe():
+            changes.append(Change("repoint", e.rom_id, e.name, "it runs another romm-shelf", e))
         seen.add(e.rom_id)
     for g in games:
         if g.wanted and g.rom_id not in seen and (only is None or g.rom_id in only):
@@ -428,44 +451,61 @@ def remove(gone: list[Entry], roots: tuple[Path, ...] | None = None) -> None:
             desktop_file(e.rom_id).unlink(missing_ok=True)
 
 
-def rename(titled: list[tuple[Entry, str]]) -> None:
-    """Give entries new display names, keeping every other byte (the appid, and so its artwork and
-    playtime, stays). A running Steam writes its own copy over the file, so the new name takes
-    effect when it restarts; `steam restart` applies the renames again while it is closed."""
-    by_file: dict[Path, dict[int, str]] = {}
-    for e, name in titled:
-        by_file.setdefault(e.file, {})[e.appid] = name
-    for path, names in by_file.items():
+def exe() -> str:
+    """The Exe a shortcut of ours runs, quoted as Steam writes it."""
+    return f'"{program()}"'
+
+
+def restamp(stamps: list[tuple[Entry, dict[str, str]]]) -> None:
+    """Set fields of entries (a new AppName, a new Exe and StartDir), keeping every other byte: the
+    appid, and so the artwork and playtime, stays. A running Steam writes its own copy over the
+    file, so the change takes effect when it restarts; `steam restart` applies it again while it
+    is closed."""
+    by_file: dict[Path, dict[int, dict[str, str]]] = {}
+    for e, fields in stamps:
+        by_file.setdefault(e.file, {}).setdefault(e.appid, {}).update(fields)
+    for path, wanted_by_appid in by_file.items():
         items, tail = _raw(path)
         top_kind, top_key, shortcuts = items[0]
         changed = []
         for entry_kind, key, fields in shortcuts:
             appid = next((struct.unpack("<I", value)[0] for kind, field, value in fields
                           if field == "appid" and kind == 0x02), None)
-            wanted = names.get(appid) if appid is not None else None
-            if wanted is None:
+            wanted = wanted_by_appid.get(appid) if appid is not None else None
+            if not wanted:
                 changed.append((entry_kind, key, fields))
                 continue
-            stamped, found = [], False
+            stamped, done = [], set()
             for kind, field, value in fields:
-                if field == "AppName":
-                    stamped.append((kind, field, wanted.encode()))
-                    found = True
+                if field in wanted:
+                    stamped.append((kind, field, wanted[field].encode()))
+                    done.add(field)
                 else:
                     stamped.append((kind, field, value))
-            if not found:
-                stamped.insert(0, (0x01, "AppName", wanted.encode()))
+            for field in wanted.keys() - done:
+                stamped.insert(0, (0x01, field, wanted[field].encode()))
             changed.append((entry_kind, key, stamped))
         tmp = path.with_name(path.name + ".romm-shelf")
         tmp.write_bytes(_dump([(top_kind, top_key, changed)]) + tail)
         tmp.replace(path)
 
 
+def rename(titled: list[tuple[Entry, str]]) -> None:
+    """Give entries new display names (restamp)."""
+    restamp([(e, {"AppName": name}) for e, name in titled])
+
+
+def _stamp(change: "Change") -> dict[str, str]:
+    if change.action == "rename":
+        return {"AppName": change.name}
+    return {"Exe": exe(), "StartDir": str(Path(program()).parent) + "/"}
+
+
 def execute(changes: list[Change], adds: bool = True,
             covers: dict[int, Callable[[], tuple[str, bytes] | None]] | None = None
             ) -> list[tuple[Change, str | None]]:
-    """Carry out a plan: (change, error or None) for each. Removals, then renames, all in one write
-    per file. Adding needs the running client, so without Steam an add fails and says so.
+    """Carry out a plan: (change, error or None) for each. Removals, then renames and repoints, all
+    in one write per file. Adding needs the running client, so without Steam an add fails and says so.
     `covers` gives each added game's RomM cover, by ROM id."""
     out: list[tuple[Change, str | None]] = []
     gone = [c for c in changes if c.action == "remove"]
@@ -475,10 +515,10 @@ def execute(changes: list[Change], adds: bool = True,
             out += [(c, None) for c in gone]
         except (OSError, ValueError) as e:
             out += [(c, str(e)) for c in gone]
-    titled = [c for c in changes if c.action == "rename" and c.entry is not None]
+    titled = [c for c in changes if c.action in ("rename", "repoint") and c.entry is not None]
     if titled:
         try:
-            rename([(c.entry, c.name) for c in titled if c.entry is not None])
+            restamp([(c.entry, _stamp(c)) for c in titled if c.entry is not None])
             out += [(c, None) for c in titled]
         except (OSError, ValueError) as e:
             out += [(c, str(e)) for c in titled]

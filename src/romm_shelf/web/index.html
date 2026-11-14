@@ -779,7 +779,7 @@ const app = createApp({
             updatesMessage.value = j.status === "done"
               ? (j.kind === "update" ? "Updated. Restart romm-shelf to use it."
                  : j.kind === "prune" ? "Old emulator files removed." : "Emulator packs updated.")
-              : `${j.kind === "update" ? "AppImage update" : j.kind === "prune" ? "Clean up" : "Emulator pack"} failed: ${j.error || "see Activity"}`;
+              : `${j.kind === "update" ? "romm-shelf update" : j.kind === "prune" ? "Clean up" : "Emulator pack"} failed: ${j.error || "see Activity"}`;
           }
           await loadUpdates();
         }
@@ -922,7 +922,7 @@ const app = createApp({
       mismatch: { color: "warning", label: "wrong checksum" },
     })[f.local] || (f.on_romm ? { color: "primary", label: "on RomM" } : { color: "grey-8", label: "missing" });
 
-    // Updates tab (design.md § Distribution): the AppImage release and the GHCR emulator packs,
+    // Updates tab (design.md § Distribution): the romm-shelf release and the GHCR emulator packs,
     // the same checks and actions as `romm-shelf update` and `romm-shelf packs`. Actions run as
     // Activity jobs; the screen refreshes when one ends (pollActivity below).
     const UPDATES = "__updates";
@@ -981,7 +981,7 @@ const app = createApp({
       if (!confirmUpdate.value) { confirmUpdate.value = true; return; }
       confirmUpdate.value = false; updatesBusy.value = "__core";
       if (await postUpdateAction("/api/update", "Update"))
-        updatesMessage.value = "Downloading the new AppImage… it takes effect when romm-shelf restarts.";
+        updatesMessage.value = "Installing the new romm-shelf… it takes effect when romm-shelf restarts.";
       else updatesBusy.value = null;
     }
     async function packAct(p) {

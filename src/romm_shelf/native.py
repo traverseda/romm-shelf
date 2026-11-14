@@ -7,6 +7,7 @@ that in its own folder, so nothing about a particular game lives here
 (design.md § Native games).
 """
 
+import fcntl
 import fnmatch
 import getpass
 import glob
@@ -438,14 +439,35 @@ def _mount(mount: Mount, timeout: float = 15, stderr=None) -> subprocess.Popen:
     raise RuntimeError(f"{mount.describe()} timed out")
 
 
-def _run_game(plan: RunPlan, output: TextIO | None) -> int:
+class AlreadyRunning(Exception):
+    """The game is already running: Steam started it a second time."""
+
+
+def hold(lock: Path) -> int:
+    """Take `lock` for one running game and return its descriptor, which the game inherits.
+
+    The lock lives as long as any holder: `play`, or the emulator after `play` has gone. Steam can
+    start a shortcut twice in a row, and the second copy runs unseen behind the first, where "Exit
+    game" never reaches it. The file is in the runtime directory, so it's never state."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise AlreadyRunning(str(lock)) from None
+    return fd
+
+
+def _run_game(plan: RunPlan, output: TextIO | None, keep: tuple[int, ...] = ()) -> int:
     """Run the program and wait for it, surviving Steam's stop signal.
 
     Steam stops a game by signalling the whole process group. That used to kill `play` while it
     waited, so the save push after the game never ran. Now a signal is forwarded to the game and
     `play` carries on to push the saves."""
     child = subprocess.Popen([str(plan.program), *plan.args], cwd=plan.cwd, env=host_env(plan.env),
-                             stdout=output, stderr=subprocess.STDOUT if output is not None else None)
+                             stdout=output, stderr=subprocess.STDOUT if output is not None else None,
+                             pass_fds=keep)
 
     def forward(signum, _frame) -> None:
         try:
@@ -464,14 +486,15 @@ def _run_game(plan: RunPlan, output: TextIO | None) -> int:
             signal.signal(sig, signal.SIG_IGN if handler in (signal.SIG_DFL, signal.default_int_handler) else handler)
 
 
-def launch(plan: RunPlan, output: TextIO | None = None) -> int:
+def launch(plan: RunPlan, output: TextIO | None = None, keep: tuple[int, ...] = ()) -> int:
     """Run the plan. `output` receives the program's stdout and stderr, which a Steam launch would
-    otherwise discard; unset passes them through to this process."""
+    otherwise discard; unset passes them through to this process. `keep`: descriptors the game
+    inherits (the lock from `hold`)."""
     mounted: list[tuple[Mount, subprocess.Popen]] = []
     try:
         for mount in plan.mounts:
             mounted.append((mount, _mount(mount, stderr=output)))
-        return _run_game(plan, output)
+        return _run_game(plan, output, keep)
     finally:
         for mount, process in reversed(mounted):
             subprocess.run(list(mount.unmount), stdout=subprocess.DEVNULL,

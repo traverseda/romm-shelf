@@ -1,5 +1,7 @@
 # GHCR emulator packs
 
+*2026-11-13: the AppImage route below is gone. romm-shelf installs with `uv tool install` from the release wheel; see design.md § Distribution. AppImage parts here are history.*
+
 *Written 2026-11-08. Status: implemented in the tree — `src/romm_shelf/packs.py`,
 `romm-shelf packs`, pack-backed `play` under bwrap, the core no-chroot AppImage,
 `packaging/packs.nix`, the build/publish/release scripts and the tag-driven

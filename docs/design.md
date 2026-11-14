@@ -94,52 +94,53 @@ available as a CLI command; see [Parity](#cli-ui-parity).
 
 ## Distribution
 
-*Decided 2026-11-07 (owner): an AppImage. It replaces rsyncing the repo to the
-Deck and running it with uv.*
+*Decided 2026-11-13 (owner): `uv tool install`, not an AppImage. It replaces the
+AppImage (decided 2026-11-07), which did nothing a Python install doesn't, and
+which broke saves: the process Steam watches (`play`) ran from the AppImage's
+FUSE mount, Steam's "Exit game" took the mount's daemon down with the game, and
+`play` died with SIGBUS before RetroArch had written its state.*
 
-- **One file**, `romm-shelf-<version>-x86_64.AppImage` (~60 MB), baked by Nix:
-  `nix build .#appimage` (`flake.nix`, `packaging/appimage.nix`). Inside:
-  python-build-standalone's relocatable CPython, the PyPI wheels `uv.lock` pins
-  (read straight from the lock, URLs and hashes included, so a lock change needs no
-  hand-kept hash), romm-shelf's own wheel, which Nix builds after running the
-  tests, and static `bwrap`/squashfs tools for native games. Plus a pinned AppImage
-  type2 runtime. Nothing under `/nix` is inside, so it needs nothing on the device
-  besides FUSE. `nix build .#romm-shelf` is the ordinary Nix package, for NixOS.
-- **Emulators are packs, not AppImage payload.** Each emulator is an OCI image on
-  GHCR (`romm-shelf-pack-retroarch`, `-dolphin`, `-pcsx2`, …). `packs.py` reads
-  the exact image digests from the release's `latest.json`, pulls missing layers
+- **Install:** `uv tool install <the release's wheel URL>`. uv fetches a Python
+  that fits `requires-python` if the host has none, and puts the `romm-shelf`
+  entry point in `~/.local/bin`. Nothing runs from a mount; every file is plain
+  disk. `nix build .#romm-shelf` is the Nix package, for NixOS.
+- **Releases** on GitHub carry the wheel, the sdist, `SHA256SUMS` and
+  `latest.json` (the version and the pack digests).
+- **Updates:** `romm-shelf update` (and the UI's Updates tab) follows
+  `releases/latest`, stable only. It downloads that release's wheel, checks it
+  against the release's `SHA256SUMS`, and runs `uv tool install --force` on it.
+  The entry point keeps its path, so the systemd unit, desktop entries and Steam
+  shortcuts keep working. Going back is `romm-shelf update --version <older>`:
+  any release installs the same way, so no previous copy is kept. A Nix install
+  or a checkout is updated the way it was installed; `update` says so.
+- **Emulators are packs.** Each emulator is an OCI image on GHCR
+  (`romm-shelf-pack-retroarch`, `-dolphin`, `-pcsx2`, …). `packs.py` reads the
+  exact image digests from the release's `latest.json`, pulls missing layers
   anonymously, and extracts their Nix store paths into a shared cache at
   `~/.local/share/romm-shelf/packs` (`ROMM_SHELF_PACKS` overrides it). Layers are
   content-addressed, so a second pack downloads only its delta. A pack-backed game
-  runs under the AppImage's static `bwrap`, which binds the cache's `nix` at `/nix`;
-  the cache is rebuildable from GHCR and is not romm-shelf state. `nix build
-  .#appimage-fat` keeps the old all-in-one nix-appimage build as a fallback while
-  the pack path is proven on the Deck.
+  runs under `bwrap`, which binds the cache's `nix` at `/nix`; the cache is
+  rebuildable from GHCR and is not romm-shelf state.
+- **The `tools` pack** carries static `bwrap`, `squashfuse_ll`, `unsquashfs`,
+  `mksquashfs` and `fusermount3` for packaged games (§ Native games). A host's own
+  `bwrap` comes first (SteamOS has one); SteamOS has no `squashfuse`, so packaged
+  games there need `romm-shelf packs install tools`.
 - **Not a Flatpak.** romm-shelf starts host programs as part of its job:
   `systemctl --user`, `steamos-add-to-steam`, Firefox (the Flatpak when it is
   installed, otherwise the host's), and native games.
   Inside a Flatpak each would need `flatpak-spawn --host`, which needs
   `org.freedesktop.Flatpak`, and that permission already removes the sandbox.
-- **Not nix-appimage or nix-bundle.** Both run the program inside a user-namespace
-  chroot that binds the bundled `/nix`, and everything it starts inherits it. Tried
-  2026-11-07: a program inside that starts its own user namespace gets EPERM from
-  `unshare()` (the kernel refuses `CLONE_NEWUSER` from a chroot). Flatpak's bwrap
-  needs one, so `romm-shelf ui` couldn't open Firefox.
-- **What it records about itself.** Units, desktop entries and the UI's server run
-  `$APPIMAGE` (the file) when romm-shelf runs from an AppImage, never the mounted
-  path inside it, which goes away when the AppImage exits. From a checkout it's
-  the `romm-shelf` script itself (`config.program()`).
-- **Games it starts** (`play`) don't inherit the AppImage runtime's `APPDIR`,
-  `APPIMAGE`, `APPIMAGE_*`, `ARGV0` and `OWD`, so a game that is itself an
-  AppImage, or starts one, doesn't take romm-shelf's for its own.
-- **Tested** on azrael (NixOS, run with binfmt's `appimage-run` bypassed, as on
-  any other distro): `--help` in 1.2 s, and `shortcut --plan` records the
-  AppImage's path. Not yet run on the Deck.
-- **Place and updates** (decided 2026-11-08): a fixed
-  `~/Applications/romm-shelf.AppImage`, so units and shortcuts survive; updates
-  come from GitHub Releases (`releases/latest/download/latest.json`), stable only
-  (no prerelease channel), and the previous file is kept once for
-  `romm-shelf update --rollback`.
+- **What it records about itself.** Units, desktop entries and Steam shortcuts
+  run the `romm-shelf` script itself (`config.program()`). `steam sync` points
+  any entry that runs another romm-shelf, such as an old AppImage's, at this one,
+  keeping its appid, artwork and playtime.
+- **Games it starts** (`play`) don't inherit an AppImage runtime's `APPDIR`,
+  `APPIMAGE`, `APPIMAGE_*`, `ARGV0` and `OWD`, should romm-shelf be started from
+  one, so a game that is itself an AppImage doesn't take that one for its own.
+- **One copy of a game at a time.** `play` holds a lock per game in
+  `$XDG_RUNTIME_DIR/romm-shelf/`, and the emulator inherits it. Steam can start a
+  shortcut twice in quick succession; the second copy ran unseen behind the first,
+  where "Exit game" never reached it (seen 2026-11-13). Now it exits at once.
 - **Open:** pack update cadence, signing and a bwrap/user-namespace fallback.
   See todo.md, together with turning patches into scripts.
 
@@ -286,6 +287,7 @@ same plan.
 |---|---|---|
 | Game start | That ROM only (`rom_ids=[id]`) | ES-DE `game-start` script → local endpoint. **Blocks** until the pull is done, so the emulator never starts against a stale save. |
 | Game end | That ROM only | ES-DE `game-end` script. Push. Sends the request and returns at once: ES-DE writes the game's `lastplayed` and play count only after the script returns, and Steam's "Exit game" kills ES-DE a second or two after the game closes. |
+| Game end (`play`) | That ROM only | `play` pushes after the game, and before it starts the game it also names itself to the background service (`/api/hook/playing`), which pushes once `play` and every process it started have exited (`proctree.py`). Steam's "Exit game" sends the game's processes SIGINT and kills what's left soon after, so `play`'s own push can be cut off; the service, which Steam didn't start, isn't. The emulator runs without bwrap's `--die-with-parent`, so it is never killed for `play` going first. RetroArch writes its state within 0.1 s of the SIGINT. *Seen 2026-11-13:* that worked from a plain install, and failed from the AppImage, whose FUSE mount went down with the game (§ Distribution). |
 | Shutdown / suspend | Everything changed since the last sync | The background service holds a logind *delay* lock. It never keeps the Deck awake: logind waits for it at most `InhibitDelayMaxSec` (5 s), so this sync is kept small. |
 | Manual | Everything, or a selection | CLI or UI |
 
@@ -559,7 +561,7 @@ roms/switch/BotW [01007EF00011E000]/        in RomM
 *Decided 2026-11-07 (owner): romm-shelf bundles its own emulators and replaces
 RetroDECK. RetroArch with libretro cores comes first, for the basic systems (NES
 first), but standalone emulators are supported the same way. The Nix package and a
-checkout use one all-in-one bundle; the AppImage and the streaming image pull one
+checkout use one all-in-one bundle; a `uv tool install` and the streaming image pull one
 pack per emulator from GHCR (design.md § Distribution). A game launches from its
 own Steam shortcut through `romm-shelf play`. Being built; nothing below runs on
 the Deck yet.*
@@ -580,7 +582,7 @@ the Deck yet.*
   RetroArch 1.22.2 unpacked from libretro's own Linux AppImage, and the cores
   romm-shelf uses, plus the standalone emulators. They are passed in through
   `ROMM_SHELF_EMULATORS` (the Nix wrapper sets it; a checkout points it at
-  `nix build .#emulators`). The AppImage and the streaming image instead install
+  `nix build .#emulators`). A `uv tool install` and the streaming image instead install
   packs from GHCR: each pack carries the same `retroarch/`, `dolphin/`, … layout,
   and `play` wraps it in `bwrap` so the pack's store is at `/nix`. The streaming
   container installs `ROMM_SHELF_PACKS_AUTO` at startup. Explicit
@@ -1108,8 +1110,8 @@ project's own setup; romm-shelf starts from a finished folder.
 
 *Added 2026-11-07 (owner) for semi-portable Windows installs; since 2026-11-08
 the same packaged-game engine also runs Linux native games (§ Native games), with
-Proton replaced by a Steam runtime wrapper. NixOS first; the AppImage privilege
-issue is separate. Packed and played on NixOS with Quake Brutalist Jam 3: Proton
+Proton replaced by a Steam runtime wrapper. NixOS first; the Deck's user-namespace
+question is separate. Packed and played on NixOS with Quake Brutalist Jam 3: Proton
 ran inside bwrap over squashfuse, the overlay accepted writes, and the manifest
 found the save. Uploaded to RomM as ROM 2998; its save round-tripped (upload and
 restore). See [winapps.md](winapps.md) for the step-by-step recipe.*
@@ -1182,9 +1184,9 @@ restore). See [winapps.md](winapps.md) for the step-by-step recipe.*
   placeholders that only make sense in another store (`<storeUserId>` and
   friends). `<winDir>` paths are read from the prefix but not isolated in the
   layout. See todo.md.
-- **Prerequisite:** bwrap needs user namespaces. The Deck AppImage must be the
-  no-chroot `packaging/appimage.nix` build, not a nix-appimage/nix-bundle chroot
-  (§ Distribution). This is being left for later; the NixOS path works directly.
+- **Prerequisite:** bwrap needs user namespaces, and on SteamOS `squashfuse` from
+  the `tools` pack (§ Distribution). This is being left for later; the NixOS path
+  works directly.
 
 ## Patches
 
@@ -1192,7 +1194,7 @@ restore). See [winapps.md](winapps.md) for the step-by-step recipe.*
 bundled ansible-core. They are how romm-shelf changes config files. Being built.*
 
 - **A patch is one Ansible playbook**, `NAME.yml`, run against localhost only
-  (`-i localhost, -c local`, the AppImage's own Python as the interpreter, no facts
+  (`-i localhost, -c local`, romm-shelf's own Python as the interpreter, no facts
   unless the playbook asks). Every module and keyword works as in Ansible:
   `lineinfile`, `ini_file`, `blockinfile`, `copy`, `template`, `systemd_service`,
   `when`, loops, handlers. Most of Ansible's machinery (inventories, ssh, become)
@@ -1208,7 +1210,7 @@ bundled ansible-core. They are how romm-shelf changes config files. Being built.
   and `config_home` (`~/.config/romm-shelf`). Each emulator's config path too
   (`retroarch_config`; `dolphin_config`, the bundled Dolphin's `Config/` folder), and `retroarch_shaders`: a link the launch remakes every
   run (`$XDG_RUNTIME_DIR/romm-shelf/retroarch-shaders`) to the bundle's slang
-  shaders, so a patched file can name a shader without pointing inside the AppImage.
+  shaders, so a patched file can name a shader without pointing inside a pack.
 - **romm-shelf's own settings** are the `settings` patch's `x_settings`, not one
   emulator's config. They are read by romm-shelf itself (which emulator it launches
   games with) and passed to every patch as extra vars. First: `retroarch`, `builtin`
@@ -1237,8 +1239,8 @@ bundled ansible-core. They are how romm-shelf changes config files. Being built.
   (`~/.config/romm-shelf/emulators/`) the first time the emulator runs, and the
   emulator's own patches run then. After that they run on `patches apply`, not on
   every launch, so an emulator's settings menu works as usual in between.
-- **Nothing in a patch points inside the AppImage.** It mounts at a different path
-  every run, so bundle paths (cores, assets, controller profiles) go on the
+- **Nothing in a patch points inside a bundle.** A pack's store moves when it is
+  updated, so bundle paths (cores, assets, controller profiles) go on the
   command line at launch (RetroArch: `--appendconfig`), never into a patched file.
 - **Ansible's own files** (`ANSIBLE_HOME`, its temp files) go in
   `$XDG_RUNTIME_DIR/romm-shelf/ansible`, not `~/.ansible`. Because checks can run
@@ -1489,9 +1491,9 @@ shortcut. Screens:
   Files that are missing both here and on RomM are folded into one row per
   system. A wrong-checksum file is never removable from the UI, because it is
   often another BIOS under that name that an emulator is using.
-- **Updates:** after BIOS. The AppImage row is `romm-shelf update --check`: installed
-  and available versions, and A (press twice) downloads, verifies and replaces
-  the AppImage, which takes effect when romm-shelf restarts. Below it, one row
+- **Updates:** after BIOS. The romm-shelf row is `romm-shelf update --check`: installed
+  and available versions, and A (press twice) downloads, verifies and installs
+  the release with uv, which takes effect when romm-shelf restarts. Below it, one row
   per emulator pack from `latest.json`: A installs a missing pack, updates an
   installed one whose digest moved (press twice), or removes it (press twice;
   its files stay until cleanup). Update N applies every newer digest, then
@@ -1501,7 +1503,7 @@ shortcut. Screens:
   [Distribution](#distribution).
 - **Activity:** the last 50 jobs the UI's server and the background service ran: installs
   (bytes), syncs from hooks, sleep or uninstall (files), BIOS downloads, and
-  AppImage/emulator updates. A
+  romm-shelf/emulator updates. A
   row expands to its per-file log. While anything runs, a strip above the hint
   bar shows it on every screen. Kept in memory only. Syncs run from the CLI are
   a separate process and don't appear.

@@ -106,7 +106,6 @@ jobs:
             prerelease=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" \
-            "dist/romm-shelf-$VERSION-x86_64.AppImage" \
             "dist/romm_shelf-$VERSION-py3-none-any.whl" \
             "dist/romm_shelf-$VERSION.tar.gz" \
             dist/SHA256SUMS \

@@ -15,8 +15,8 @@ fi
 
 PLAN=0
 
-# The packs a release publishes. The AppImage and the streaming image both pull these names.
-PACK_NAMES_DEFAULT="retroarch dolphin pcsx2 ppsspp rpcs3 azahar cemu eden proton steam-runtime"
+# The packs a release publishes. A desktop install and the streaming image both pull these names.
+PACK_NAMES_DEFAULT="retroarch dolphin pcsx2 ppsspp rpcs3 azahar cemu eden proton steam-runtime tools"
 PACK_NAMES=${ROMM_SHELF_PACKS:-$PACK_NAMES_DEFAULT}
 
 die() {

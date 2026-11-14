@@ -37,30 +37,27 @@ Pick the **KDE Plasma** desktop when the installer asks. Everything below assume
 Open Konsole and run:
 
 ```bash
-sudo pacman -Syu --needed steam firefox fuse3
+sudo pacman -Syu --needed steam firefox uv
 ```
 
 - **Steam** runs the games and handles controllers. Start it once and sign in.
 - **Firefox** is what romm-shelf's full-screen interface opens in. CachyOS's own browser doesn't count.
-- **fuse3** lets the romm-shelf AppImage open itself. It's usually already there.
+- **uv** installs romm-shelf and keeps it up to date.
 
 ## 3. Install romm-shelf
 
-1. Download the `romm-shelf-<version>-x86_64.AppImage` file from the
-   [latest release](https://github.com/traverseda/romm-shelf/releases/latest) with Firefox.
-   It goes to `~/Downloads`.
-2. Put it in its permanent place, under a fixed name, and make `romm-shelf` a command:
+1. Install it with uv, from the
+   [latest release](https://github.com/traverseda/romm-shelf/releases/latest) (put that
+   release's version in both places):
 
    ```bash
-   mkdir -p ~/Applications ~/.local/bin
-   install -m 0755 ~/Downloads/romm-shelf-*-x86_64.AppImage ~/Applications/romm-shelf.AppImage
-   ln -sf ~/Applications/romm-shelf.AppImage ~/.local/bin/romm-shelf
+   uv tool install https://github.com/traverseda/romm-shelf/releases/download/v0.3.6/romm_shelf-0.3.6-py3-none-any.whl
    ```
 
-   Keep the name `romm-shelf.AppImage`. Steam shortcuts point at it, and updates replace that
-   file, so a different name breaks them.
+   uv puts the `romm-shelf` command in `~/.local/bin`. Steam shortcuts point at it, and updates
+   reinstall it in the same place.
 
-3. Close Konsole, open a new one, and check it runs:
+2. Close Konsole, open a new one, and check it runs:
 
    ```bash
    romm-shelf --help
@@ -68,6 +65,12 @@ sudo pacman -Syu --needed steam firefox fuse3
 
    If it says `command not found`, run `fish_add_path ~/.local/bin` (CachyOS's terminal uses the
    fish shell), then open a new Konsole and try again.
+
+3. Install the emulators you want, for example RetroArch:
+
+   ```bash
+   romm-shelf packs install retroarch
+   ```
 
 ## 4. Connect to RomM
 
@@ -139,7 +142,7 @@ romm-shelf update --yes      # downloads, checks and installs it
 romm-shelf packs update      # newer emulators
 ```
 
-`romm-shelf update --rollback` goes back to the previous version if an update misbehaves.
+`romm-shelf update --version <older>` goes back to an earlier release if an update misbehaves.
 Keep CachyOS itself up to date with `sudo pacman -Syu`.
 
 ## Removing it
@@ -148,7 +151,7 @@ Remove the **RomM Shelf** and game entries from Steam (right-click â†’ Manage â†
 non-Steam game from your library), then:
 
 ```bash
-rm ~/Applications/romm-shelf.AppImage ~/Applications/romm-shelf.AppImage.previous ~/.local/bin/romm-shelf
+uv tool uninstall romm-shelf
 rm -r ~/.config/romm-shelf ~/.local/share/romm-shelf
 ```
 

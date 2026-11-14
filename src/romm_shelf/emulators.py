@@ -172,7 +172,8 @@ class LibretroCore:
         home = emulator_home()
         config = home / "retroarch/retroarch.cfg"
         appended = runtime / "retroarch-bundle.cfg"
-        args = ("--config", str(config), "--appendconfig", str(appended), "--libretro", str(core),
+        # --verbose: its output goes to the play log, which then says whether the state was written.
+        args = ("--verbose", "--config", str(config), "--appendconfig", str(appended), "--libretro", str(core),
                 "--fullscreen", str(content(rom)))
         # RetroArch lays out its default folders under $XDG_CONFIG_HOME/retroarch on every start:
         # next to its config, never in ~/.config/retroarch.

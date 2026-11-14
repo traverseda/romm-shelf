@@ -1,5 +1,7 @@
 # Deployment notes
 
+*2026-11-13: the AppImage route below is gone. romm-shelf installs with `uv tool install` from the release wheel; see design.md § Distribution. AppImage parts here are history.*
+
 *Written 2026-11-07. These are notes, not a contract. [docs/design.md](docs/design.md)
 still governs behaviour; this file is about how romm-shelf reaches a machine.*
 

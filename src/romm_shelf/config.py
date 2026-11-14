@@ -16,42 +16,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 RETRODECK_CONFIG = Path("~/.var/app/net.retrodeck.retrodeck/config/retrodeck/retrodeck.json")
 
-# Set by the AppImage runtime; nothing romm-shelf starts should inherit them.
+# Set by an AppImage's runtime. romm-shelf isn't one, but it can be started from one (a desktop
+# launcher, another tool), and nothing it starts should take that AppImage for its own.
 APPIMAGE_ENV = ("APPDIR", "APPIMAGE", "ARGV0", "OWD")
 
 
-def _from_appimage() -> bool:
-    """Whether this code is the AppImage's own, not one that started us with its variables set.
-
-    In a plain AppDir the code is under $APPDIR. The Nix-built AppImage (flake.nix) binds its
-    $APPDIR/nix to /nix, so there the code runs from /nix/store and its copy is under $APPDIR/nix.
-    """
-    appdir = os.environ.get("APPDIR")
-    if not (os.environ.get("APPIMAGE") and appdir):
-        return False
-    here = Path(__file__).resolve()
-    return here.is_relative_to(Path(appdir).resolve()) or (Path(appdir) / here.relative_to("/")).is_file()
-
-
-def appimage_path() -> Path | None:
-    """The AppImage file being run, or None from a checkout, Nix or PyPI install.
-
-    An APPIMAGE inherited from some other AppImage doesn't count.
-    """
-    if _from_appimage():
-        return Path(os.environ["APPIMAGE"])
-    return None
-
-
 def program() -> str:
-    """How to run this same romm-shelf again, from a unit, a desktop entry or a child process.
-
-    From an AppImage that's the AppImage file: the mounted path inside it goes away when it exits.
-    Otherwise the running script.
-    """
-    path = appimage_path()
-    if path is not None:
-        return str(path)
+    """How to run this same romm-shelf again, from a unit, a desktop entry or a child process:
+    the running script. A `uv tool install` keeps it at the same path across updates."""
     return str(Path(sys.argv[0]).resolve())
 
 
@@ -129,8 +101,8 @@ class Settings(BaseSettings):
     Unset: RetroDECK's, from retrodeck_config, if it exists; otherwise ~/Emulation/romm-shelf."""
 
     emulators: Path | None = None
-    """The bundled emulators (design.md § Bundled emulators). The AppImage sets it; a checkout points
-    it at `nix build .#emulators`."""
+    """The bundled emulators (design.md § Bundled emulators): the Nix package sets it; a checkout
+    points it at `nix build .#emulators`. Otherwise they come from packs."""
 
     retrodeck_config: Path = RETRODECK_CONFIG
     """RetroDECK's retrodeck.json, which names every path romm-shelf works with."""

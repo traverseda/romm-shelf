@@ -12,7 +12,7 @@
 # eden/{bin/eden, lib, default/qt-config.ini}.
 { lib, runCommand, writeShellScript, writeText, nixgl, libglvnd, retroarch-bare, libretro, libretro-core-info, retroarch-assets,
   retroarch-joypad-autoconfig, libretro-shaders-slang, dolphin-emu, pcsx2, ppsspp, rpcs3, azahar, cemu,
-  eden, bubblewrap, squashfuse, squashfsTools, fuse3, proton-ge-bin, fetchurl, components ? null }:
+  eden, bubblewrap, squashfuse, squashfsTools, fuse3, proton-ge-bin, fetchurl, pkgsStatic, components ? null }:
 
 let
   # A component is one emulator's folder in the bundle. The full bundle (null) also carries the
@@ -21,7 +21,7 @@ let
   # Runtimes for packaged games (design.md § Native games, § Windows games). Pack-only: a desktop
   # host already has Steam's own Proton and Steam Linux Runtime; the streaming image has no Steam.
   # Their files are copied, not linked, so they run from wherever a pack is extracted.
-  runtimeComponents = [ "proton" "steam-runtime" ];
+  runtimeComponents = [ "proton" "steam-runtime" "tools" ];
   selected = if components == null then allComponents else components;
   want = name: builtins.elem name selected;
   withTools = components == null;
@@ -50,6 +50,7 @@ let
     eden = eden.version;
     proton = proton-ge-bin.version;
     steam-runtime = steamRuntimeVersion;
+    tools = "${pkgsStatic.bubblewrap.version}+${pkgsStatic.squashfuse.version}";
   };
 
   # Exactly the cores romm_shelf_retroarch declares: file stem -> nixpkgs package. The systems
@@ -409,8 +410,8 @@ runCommand "romm-shelf-emulators${if components == null then "" else "-" + lib.c
 
   ${lib.optionalString withTools ''
   # Tools for Windows native games (design.md § Native games, Windows games): the squashfs is
-  # mounted read-only and bubblewrap overlays it with a writable layer. Bundled so the AppImage
-  # doesn't depend on the host having them.
+  # mounted read-only and bubblewrap overlays it with a writable layer. Bundled so a host that
+  # runs the full bundle doesn't depend on having them.
   mkdir -p $out/bin
   ln -s ${lib.getExe' bubblewrap "bwrap"} $out/bin/bwrap
   ln -s ${lib.getExe' squashfuse "squashfuse_ll"} $out/bin/squashfuse_ll
@@ -538,6 +539,19 @@ runCommand "romm-shelf-emulators${if components == null then "" else "-" + lib.c
   cp -rL ${proton-ge-bin.steamcompattool} $out/proton
   chmod -R u+w $out/proton
   [ -x $out/proton/proton ] || { echo "no proton script in proton-ge-bin"; exit 1; }
+  ''}
+
+  ${lib.optionalString (want "tools") ''
+  # The host tools packaged games need (design.md § Native games): bubblewrap, squashfuse and the
+  # squashfs tools, static and copied, so they run from wherever the pack is extracted on a host
+  # that has none of them (SteamOS has bwrap and the squashfs tools, but no squashfuse).
+  mkdir -p $out/tools/bin
+  cp ${lib.getExe pkgsStatic.bubblewrap} $out/tools/bin/bwrap
+  cp ${lib.getExe' pkgsStatic.squashfuse "squashfuse_ll"} $out/tools/bin/squashfuse_ll
+  cp ${lib.getExe' pkgsStatic.squashfsTools "unsquashfs"} $out/tools/bin/unsquashfs
+  cp ${lib.getExe' pkgsStatic.squashfsTools "mksquashfs"} $out/tools/bin/mksquashfs
+  cp ${lib.getExe' pkgsStatic.fuse3 "fusermount3"} $out/tools/bin/fusermount3
+  chmod -R u+w $out/tools
   ''}
 
   ${lib.optionalString (want "steam-runtime") ''
