@@ -303,10 +303,15 @@ removing it is refused outright. A game started by the ES-DE hooks isn't
 watched, so none of this covers it.
 
 ES-DE custom event scripts are off by default
-(`CustomEventScripts=false` in `es_settings.xml`). The `hooks` patch writes the
-scripts into `~/Emulation/retrodeck/ES-DE/scripts/` and turns on the setting;
-removing it takes the scripts out and turns the setting back off, unless
-someone else's scripts are there. See [Patches](#patches).
+(`CustomEventScripts=false` in `es_settings.xml`). A **`hooks` patch** used to write
+the scripts into `~/Emulation/retrodeck/ES-DE/scripts/` and turn on the setting,
+and removing it took the scripts out again. Measured 2026-11-29, no such patch is
+offered: `src/romm_shelf/playbooks/` holds azahar, background-sync, cemu, crt-shader,
+crt-shader-game, dolphin, dolphin-game, eden, nintendo-layout, pcsx2, ppsspp,
+retroarch, rpcs3, settings, steam-shortcut and steam-shortcuts, and no `hooks`
+entry. What still exists is the other side: `POST /api/hook/game-start` and
+`POST /api/hook/game-end` on the daemon, and `romm-shelf hook <event> <rom_path>`
+for a script that is already installed. See [Patches](#patches).
 
 ### Conflicts
 
@@ -1121,7 +1126,8 @@ The game service is how a game asks romm-shelf to sync its saves: pull them
 before it starts, and push them once it has gone. Steam's "Exit game" kills the
 game's whole process tree, so nothing inside that tree can be trusted to push
 afterwards. The service runs outside the tree and watches it instead, which is
-the job `/api/hook/playing` did before it. It uses D-Bus rather than HTTP because:
+the job the ES-DE hooks did before it (`POST /api/hook/game-start` and
+`POST /api/hook/game-end`, which are still served). It uses D-Bus rather than HTTP because:
 - The session bus can start romm-shelf when the game first calls.
 - Only the user's own programs can reach it, and it needs no port.
 - The name either exists or it doesn't, so a game can tell whether romm-shelf is
@@ -1705,9 +1711,15 @@ layer where patches are managed.*
   `video_driver = vulkan` unless it's already vulkan or glcore (gl, RetroArch's
   Linux default, can't run slang). None leaves these as they are.
 - Only the bundled RetroArch for now; a local RetroArch keeps its own shaders.
-- **Dropped** (2026-11-07): `hooks` and `eden`/`eden-accuracy` go with
-  ES-DE and RetroDECK; `gyro` too. Their code (`hooks.py`, `external.py`,
-  `gyro.py`, `patching.py`) is unused and goes once the new engine is committed.
+- **Dropped from the patch list** (2026-11-07): `hooks` and `eden`/`eden-accuracy`
+  went with ES-DE and RetroDECK as installable patches. Measured 2026-11-29, that is
+  true of the patch list only; the sentence this bullet used to carry - "their code
+  (`hooks.py`, `external.py`, `gyro.py`, `patching.py`) is unused" - no longer describes
+  the tree. `gyro.py` (186 lines) has a `romm-shelf gyro` command, `external.py`
+  (318 lines) and `patching.py` (363 lines) are each imported by other modules in
+  `src/romm_shelf`, and only `hooks.py` (84 lines) is unimported there while
+  `tests/test_hooks.py` still exercises it. Deleting that file is a decision, not a
+  cleanup: it is how ES-DE reaches the daemon on a box that has the scripts.
 - **Controller input only counts while the page has focus.** The Gamepad API
   keeps reporting presses while Steam's menu is open in Game Mode; the d-pad
   and A presses that picked "Exit game" used to land on Remove and confirm it
