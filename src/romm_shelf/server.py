@@ -25,13 +25,15 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from romm_shelf import bios, emulators, media, mods, packs, patches, player, proctree, sleep, slots, steam
+from romm_shelf import bios, emulators, games, media, mods, packs, patches, player, sleep, slots, steam
 from romm_shelf import update as updater
 from romm_shelf.adapters import DiscReader, load_adapters
 from romm_shelf.auth import Session, load_session
 from romm_shelf.config import Settings, host_env, play_log, program
 from romm_shelf.layout import RetroDeckLayout
-from romm_shelf.library import LocalRom, match, remember, scan_local
+from romm_shelf.execute import Gate
+from romm_shelf.games import GameService
+from romm_shelf.library import LocalRom, lookup, match, remember, scan_local
 from romm_shelf.romm import Rom
 from romm_shelf.sync import inventory
 from romm_shelf.service import SyncResult, resolve_slots, rom_for_path, switch_slot, sync_roms
@@ -186,17 +188,61 @@ class Shelf:
                 return rom
         return None
 
+    def rom_for_game(self, path: str) -> Rom | None:
+        """The RomM ROM for a game file a game names to the game service, or None if it isn't one.
+
+        Matched by path, as everywhere (design.md § Library matching). The launch index only says
+        which ROM to ask RomM about, one request instead of the whole library; RomM's answer
+        decides. A file the index doesn't know falls back to the library."""
+        layout = self.layout
+        given = Path(path)
+        for roms, file in ((layout.roms, given), (layout.roms.resolve(), given.resolve())):
+            try:
+                system, entry = file.relative_to(roms).parts[:2]
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+        local = LocalRom(system, layout.roms / system / entry)
+        if (rom_id := lookup(system, entry)) is not None:
+            try:
+                rom = Rom.model_validate(self.client.rom_details(rom_id))
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code != 404:
+                    raise
+            else:
+                if match([local], [rom]).matched:
+                    return rom
+        rom = self.rom_for_path(str(local.path))
+        if rom is not None:
+            remember([(local, rom)])
+        return rom
+
+    def game_service(self) -> GameService:
+        def pull(rom: Rom, gate: Gate) -> SyncResult:
+            # restore, as `play`'s pull: saves this device synced before and no longer has come back.
+            return self.sync([rom.id], "game-start", remote=[rom], restore=True, gate=gate)
+
+        def push(rom: Rom) -> SyncResult:
+            return self.sync([rom.id], "game-end", remote=[rom])
+
+        return GameService(self.rom_for_game, pull, push, deadline=self.settings.start_deadline)
+
     def sync_job(self, rom_ids: list[int] | None, why: str) -> dict:
         return self.start_job("sync", f"{why}: {self._names(rom_ids)}",
                               rom_id=rom_ids[0] if rom_ids and len(rom_ids) == 1 else None)
 
-    def sync(self, rom_ids: list[int] | None, why: str, job: dict | None = None) -> SyncResult:
+    def sync(self, rom_ids: list[int] | None, why: str, job: dict | None = None, *,
+             remote: list[Rom] | None = None, restore: bool = False, gate: Gate | None = None) -> SyncResult:
+        """`remote` is the RomM ROMs in scope; the library's when unset."""
         started = time.time()
         job = job or self.sync_job(rom_ids, why)
         job["current"] = "checking RomM"
         try:
             result = sync_roms(self.session, self.client, self.layout, self.adapters, rom_ids,
-                               remote=list(self.library().roms.values()),
+                               remote=remote if remote is not None else list(self.library().roms.values()),
+                               restore=restore, gate=gate,
                                progress=lambda r, step, error: _step_progress(job, r, step, error))
         except Exception as e:
             self.end_job(job, str(e))
@@ -263,6 +309,8 @@ class Shelf:
         local = lib.local.get(rom_id)
         if local is None:
             raise HTTPException(404, "not on this device")
+        if rom_id in games.running_rom_ids():
+            raise HTTPException(409, "the game is running; close it first")
         # Push its saves first; uninstalling never loses progress. A failed push stops the removal.
         result = self.sync([rom_id], "uninstall")
         if result.failed:
@@ -277,6 +325,12 @@ class Shelf:
         steam_errors = [e for _, e in steam.execute(steam.plan([], {rom_id: name}, {rom_id})) if e]
         return {"removed": [str(p) for p in removed], "kept": [str(p) for p in kept], "saves_kept": True,
                 "steam": {"errors": steam_errors, "until_restart": steam.running()}}
+
+    def is_running(self, rom_id: int) -> bool:
+        """Running, as the game service sees it (a launch from Steam included), or a `play` this
+        server started that hasn't called Start yet."""
+        process = self.playing.get(rom_id)
+        return (process is not None and process.poll() is None) or rom_id in games.running_rom_ids()
 
     def changed_rom_ids(self, since: float | None = None) -> list[int]:
         lib = self.library()
@@ -342,16 +396,19 @@ def background_sync(shelf: "Shelf", interval: float = BACKGROUND_INTERVAL, round
         time.sleep(interval)
 
 
-def create_app(settings: Settings | None = None, *, ui: bool = False, watch_sleep: bool = True) -> FastAPI:
+def create_app(settings: Settings | None = None, *, ui: bool = False, background: bool = True) -> FastAPI:
     """The background service (ui=False: on the hook port, syncs before sleep) or the UI's server.
 
     The UI's server lives only as long as `romm-shelf ui`, so nothing on the Patches
     tab, the background patch included, can take down the UI it's shown in.
+    `background=False` leaves out what reaches outside the process (the sleep lock, the
+    background sync, the game service on the session bus), for tests.
     """
     shelf = Shelf(settings or Settings())
     app = FastAPI(title="romm-shelf")
 
-    if watch_sleep and not ui:
+    if background and not ui:
+        games.serve(shelf.game_service())
         def before_sleep(what: str):
             ids = shelf.changed_rom_ids()
             if ids:
@@ -378,21 +435,6 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
                 shelf.sync([r.id], "game-end")
         threading.Thread(target=work, daemon=True).start()
         return {"synced": "queued"}
-
-    # `play` names itself before the game starts. Steam's "Exit game" can kill `play` before
-    # it pushes (proctree.py), so this service, outside Steam's tree, pushes once the game and
-    # everything it started have exited. After a normal exit `play` has pushed already, and
-    # this finds nothing to do.
-    @app.post("/api/hook/playing", status_code=202)
-    def playing(rom_id: int, pid: int):
-        def work():
-            proctree.wait(pid)
-            try:
-                shelf.sync([rom_id], "game-end")
-            except Exception as e:  # offline: the background sync pushes it later
-                logger.warning("game-end sync of {}: {}", rom_id, e)
-        threading.Thread(target=work, daemon=True).start()
-        return {"watching": pid}
 
     def entry(rom: Rom, lib: Library) -> dict:
         local = lib.local.get(rom.id)
@@ -479,7 +521,7 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
             target = slots.parse_name(name)
         except slots.SlotError as e:
             raise HTTPException(400, str(e))
-        if (process := shelf.playing.get(rom_id)) is not None and process.poll() is None:
+        if shelf.is_running(rom_id):
             raise HTTPException(409, "the game is running; close it first")
         if job := shelf.running("slot", rom_id):
             return job
@@ -547,12 +589,12 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
             raise HTTPException(409, f"{name} is not on this device")
         try:  # refuse a game nothing here can run before touching Steam
             player.run_plan(shelf.settings, shelf.layout, local)
-        except player.NotPlayable as e:
+        except (player.NotPlayable, FileNotFoundError) as e:
+            # A missing tools helper (squashfuse, bwrap) reaches the user as this text, not a 500.
+            logger.error("play {}: no run plan: {}", rom_id, e)
             raise HTTPException(409, f"{name} can't run here: {e}")
-        if (process := shelf.playing.get(rom_id)) is not None:
-            if process.poll() is None:
-                raise HTTPException(409, f"{name} is already running")
-            shelf.playing.pop(rom_id, None)
+        if shelf.is_running(rom_id):
+            raise HTTPException(409, f"{name} is already running")
         if job := shelf.running("play", rom_id):
             return job
         job = shelf.start_job("play", name, rom_id=rom_id)
@@ -565,16 +607,18 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, watch_slee
                     process = subprocess.Popen([program(), "play", str(rom_id)], env=host_env(),
                                                start_new_session=True)
                     shelf.playing[rom_id] = process
-                    job["log"].append({"step": f"running romm-shelf play {rom_id}", "error": None})
+                    job["log"].append({"step": f"running romm-shelf play {rom_id}; "
+                                               f"its steps go to {play_log(rom_id)}", "error": None})
                     try:
                         code = process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        shelf.end_job(job)  # the game is up; `play` writes any later failure to its log
-                        process.wait()
-                        return
+                        # The game is up. Keep the job open, so Activity carries how it ended.
+                        job["current"] = f"pid {process.pid}"
+                        code = process.wait()
                     if code:
                         shelf.end_job(job, f"romm-shelf play {rom_id} exited {code}; see {play_log(rom_id)}")
                     else:
+                        job["log"].append({"step": "exited 0", "error": None})
                         shelf.end_job(job)
                 except Exception as e:
                     logger.exception("launch of {} failed", rom_id)

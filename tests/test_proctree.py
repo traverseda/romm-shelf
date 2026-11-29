@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
@@ -10,10 +9,7 @@ import sys
 import threading
 import time
 
-from fastapi.testclient import TestClient
-
-from romm_shelf import proctree, server
-from romm_shelf.server import create_app
+from romm_shelf import proctree
 
 # The game: writes its state only after SIGTERM, half a second later, as RetroArch does on exit.
 GAME = (
@@ -75,22 +71,3 @@ def test_wait_returns_at_once_for_a_process_that_is_gone():
     started = time.monotonic()
     proctree.wait(gone.pid)
     assert time.monotonic() - started < 1
-
-
-def test_the_background_service_pushes_a_game_once_its_tree_exits(settings, monkeypatch):
-    settings.credentials_path.write_text(
-        json.dumps({"url": "http://example.test", "token": "t", "device_id": "d"}))
-    synced = []
-    waited = []
-    monkeypatch.setattr(proctree, "wait", lambda pid: waited.append(pid))
-    monkeypatch.setattr(server.Shelf, "sync", lambda self, ids, why, job=None: synced.append((ids, why)))
-    client = TestClient(create_app(settings, watch_sleep=False))
-
-    res = client.post("/api/hook/playing", params={"rom_id": 900, "pid": 4242})
-    assert res.status_code == 202
-    for _ in range(100):
-        if synced:
-            break
-        time.sleep(0.01)
-    assert waited == [4242]
-    assert synced == [([900], "game-end")]

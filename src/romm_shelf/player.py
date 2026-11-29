@@ -76,4 +76,5 @@ def plan_lines(name: str, run: RunPlan, offline: bool = False) -> list[str]:
     """What `play --plan` prints before anything runs."""
     if offline:
         return [f"no RomM connection: run {name} with its local saves", *run.describe()]
-    return [f"pull saves of {name}", *run.describe(), f"push saves of {name}"]
+    return [f"game service: pull saves of {name}", *run.describe(),
+            f"game service: push saves of {name} once it and everything it started have exited"]

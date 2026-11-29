@@ -1,8 +1,9 @@
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from romm_shelf.adapters import load_adapters
-from romm_shelf.execute import BACKUP_DIR, STATE_LABEL, backup, plan_saves, plan_states, run
+from romm_shelf.execute import BACKUP_DIR, STATE_LABEL, Gate, backup, plan_saves, plan_states, run
 from romm_shelf.library import match, scan_local
 from romm_shelf.romm import NegotiateResponse, ServerState
 from romm_shelf.sync import inventory
@@ -160,3 +161,129 @@ def test_run_reports_each_step(layout, remote):
     assert run(steps, Client(), device_id="d", layout=layout, session_id=7,
                on_step=lambda s, err: seen.append((s.action, err))) == (1, 1)
     assert seen == [("download", None), ("upload", "server said no")]
+
+
+# A gated run: one game's pull before it starts (design.md § The game service).
+
+FROM_BELOW = "from_below [2026-10-26_15-09-31].srm"
+
+
+class FailingClient(FakeClient):
+    def download_save(self, save_id, **kw):
+        if save_id == 4:
+            raise ConnectionError("RomM went away")
+        return super().download_save(save_id, **kw)
+
+
+def _two_downloads(layout, remote):
+    inv, locals_, adapters = _setup(layout, remote)
+    return plan_saves(_resp(_op("download", 1006, WIZ, save_id=3), _op("download", 1390, FROM_BELOW, save_id=4)),
+                      inv, locals_, adapters, layout)
+
+
+def _save_files(layout):
+    return {p: p.read_bytes() for p in layout.saves.rglob("*") if p.is_file()}
+
+
+def test_gated_run_writes_everything_then_confirms(layout, remote):
+    steps = _two_downloads(layout, remote)
+    client, gate = FakeClient(), Gate()
+    assert run(steps, client, device_id="d", layout=layout, session_id=7, gate=gate) == (2, 0)
+    assert gate.committed and gate.settled.is_set()
+    assert all(s.path.read_bytes() == b"from server" for s in steps)
+    kinds = [c[0] for c in client.calls]
+    # Both fetched before anything was written, both confirmed after.
+    assert kinds == ["download", "download", "confirm", "confirm", "complete"]
+
+
+def test_gated_run_with_a_failed_download_writes_nothing_and_confirms_nothing(layout, remote):
+    steps = _two_downloads(layout, remote)
+    before = _save_files(layout)
+    client, gate = FailingClient(), Gate()
+    assert run(steps, client, device_id="d", layout=layout, session_id=7, gate=gate) == (0, 2)
+    assert _save_files(layout) == before  # not even the download that worked, nor a backup
+    assert not gate.committed and gate.settled.is_set()
+    assert not [c for c in client.calls if c[0] == "confirm"]
+    assert client.calls[-1] == ("complete", 7, {"completed": 0, "failed": 2})
+
+
+def test_gate_closed_before_the_local_work_writes_nothing(layout, remote):
+    """The deadline passed while RomM was still answering: the game may already have read its saves."""
+    steps = _two_downloads(layout, remote)
+    before = _save_files(layout)
+    gate = Gate()
+    assert gate.close("not written: the game may have started") is False
+    errors = []
+    client = FakeClient()
+    assert run(steps, client, device_id="d", layout=layout, session_id=7, gate=gate,
+               on_step=lambda s, e: errors.append(e)) == (0, 2)
+    assert _save_files(layout) == before
+    assert errors == ["not written: the game may have started"] * 2
+    assert not [c for c in client.calls if c[0] == "confirm"]
+
+
+def test_closing_a_gate_after_its_writes_reports_them_written(layout, remote):
+    steps = _two_downloads(layout, remote)
+    gate = Gate()
+    run(steps, FakeClient(), device_id="d", layout=layout, session_id=7, gate=gate)
+    assert gate.close("too late") is True
+
+
+def test_gate_close_waits_for_local_work_under_way():
+    gate, inside, release = Gate(), threading.Event(), threading.Event()
+
+    def work():
+        with gate.hold():
+            inside.set()
+            release.wait(5)
+
+    t = threading.Thread(target=work)
+    t.start()
+    inside.wait(5)
+    closed = []
+    closer = threading.Thread(target=lambda: closed.append(gate.close("deadline")))
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive()  # still writing: close() doesn't return over it
+    release.set()
+    closer.join(5)
+    t.join(5)
+    assert closed == [True]
+
+
+# Any other sync leaves a running game's files alone (design.md § The game service).
+
+def test_a_running_games_steps_are_skipped(layout, remote):
+    steps = _two_downloads(layout, remote)
+    before = _save_files(layout)
+    client, errors = FakeClient(), {}
+    done = run(steps, client, device_id="d", layout=layout, session_id=7, running=lambda: {1006},
+               on_step=lambda s, e: errors.__setitem__(s.rom.id, e))
+    assert done == (1, 1)
+    assert "game is running" in errors[1006] and errors[1390] is None
+    assert ("download", 3) not in client.calls  # not even fetched
+    wiz = layout.saves / "nes" / WIZ
+    assert wiz.read_bytes() == before[wiz]
+
+
+def test_a_game_that_starts_during_the_download_is_not_written(layout, remote):
+    steps = _two_downloads(layout, remote)[:1]
+    before = _save_files(layout)
+    running = set()
+
+    class StartsMidDownload(FakeClient):
+        def download_save(self, save_id, **kw):
+            running.add(1006)  # the player launched it while this was downloading
+            return super().download_save(save_id, **kw)
+
+    client = StartsMidDownload()
+    assert run(steps, client, device_id="d", layout=layout, session_id=7, running=lambda: running) == (0, 1)
+    assert _save_files(layout) == before
+    assert not [c for c in client.calls if c[0] == "confirm"]
+
+
+def test_the_games_own_pull_is_not_skipped(layout, remote):
+    """The gated pull at Start runs while its game is registered: the gate guards it instead."""
+    steps = _two_downloads(layout, remote)
+    assert run(steps, FakeClient(), device_id="d", layout=layout, session_id=7, gate=Gate(),
+               running=lambda: {1006, 1390}) == (2, 0)

@@ -287,9 +287,20 @@ same plan.
 |---|---|---|
 | Game start | That ROM only (`rom_ids=[id]`) | ES-DE `game-start` script → local endpoint. **Blocks** until the pull is done, so the emulator never starts against a stale save. |
 | Game end | That ROM only | ES-DE `game-end` script. Push. Sends the request and returns at once: ES-DE writes the game's `lastplayed` and play count only after the script returns, and Steam's "Exit game" kills ES-DE a second or two after the game closes. |
-| Game end (`play`) | That ROM only | `play` pushes after the game, and before it starts the game it also names itself to the background service (`/api/hook/playing`), which pushes once `play` and every process it started have exited (`proctree.py`). Steam's "Exit game" sends the game's processes SIGINT and kills what's left soon after, so `play`'s own push can be cut off; the service, which Steam didn't start, isn't. The emulator runs without bwrap's `--die-with-parent`, so it is never killed for `play` going first. RetroArch writes its state within 0.1 s of the SIGINT. *Seen 2026-11-13:* that worked from a plain install, and failed from the AppImage, whose FUSE mount went down with the game (§ Distribution). |
+| Game start and end (`play`) | That ROM only | `play` calls the game service's `Start` with its own pid (§ The game service). The service pulls the saves before `play` starts the game, then pushes once `play` and every process it started have exited (`proctree.py`). `play` does no sync of its own. Steam's "Exit game" sends the game's processes SIGINT and kills what's left soon after, so a push from inside the tree could be cut off; the service, which Steam didn't start, isn't. The emulator runs without bwrap's `--die-with-parent`, so it is never killed for `play` going first. RetroArch writes its state within 0.1 s of the SIGINT. If the service can't be reached, the game starts unsynced and the background sync takes its saves later. |
+| Background, every 15 min | Everything changed since the last one that worked | The background service. |
 | Shutdown / suspend | Everything changed since the last sync | The background service holds a logind *delay* lock. It never keeps the Deck awake: logind waits for it at most `InhibitDelayMaxSec` (5 s), so this sync is kept small. |
 | Manual | Everything, or a selection | CLI or UI |
+
+**A running game's saves belong to it.** Every sync except that game's own pull
+and push skips a ROM the game service is watching: the background sync, the
+sync before sleep, a manual sync from the CLI or the UI, installing, and
+removing. The service is asked just before each step and again just before the
+step touches a file, so a game started during a long sync is caught too. A
+skipped step counts as failed: the background sync tries it again, and the
+game's push on exit covers it anyway. Switching a running game's save slot or
+removing it is refused outright. A game started by the ES-DE hooks isn't
+watched, so none of this covers it.
 
 ES-DE custom event scripts are off by default
 (`CustomEventScripts=false` in `es_settings.xml`). The `hooks` patch writes the
@@ -412,11 +423,12 @@ shelf, installing and managing games still need RomM.*
   local file is matched to it by RomM. A launch index in
   `$XDG_CACHE_HOME/romm-shelf/launch-index.json` (`ROMM_SHELF_CACHE_DIR`
   overrides the folder) maps `rom_id -> system/name` under `roms/`. It is written
-  whenever a match is made (`play` online, a sync that runs, the UI's library)
-  and read only when
-  RomM can't be reached. A stale entry whose file is gone is ignored. It is a
-  cache: deleting it costs an offline launch until the next match rebuilds it,
-  and it is never consulted to decide what to sync.
+  whenever a match is made (`play` online, a sync that runs, the UI's library).
+  It is read when RomM can't be reached, and by the game service, which reads it
+  backwards to pick which ROM to ask RomM about (§ The game service). A stale
+  entry whose file is gone is ignored. It is a cache: deleting it costs an
+  offline launch, or a slower `Start`, until the next match rebuilds it. It is
+  never consulted to decide what to sync. RomM's answer decides that.
 - **A ROM RomM says is missing** (a 404) is still an error: the index is not used
   to launch a game RomM no longer has.
 - **Patches.** Applying a patch is `ansible-playbook` on this machine and needs
@@ -991,6 +1003,286 @@ alternatives. An emulator added this way (Eden, for Switch) is one patch
   takes out the find rule, the links and the component folder. Saves, keys and
   firmware stay, and so do folder settings pointed at them.
 
+## Packaged games
+
+*Decided 2026-11-13 (owner): a packaged game, Linux or Windows, is one
+AppImage. It replaces the bare squashfs archive described in § Native games and
+§ Windows games, which is still what the code builds and runs. Nothing below is
+built yet; open items are in todo.md.*
+
+A bare squashfs only runs through romm-shelf, and the knowledge of how to run it
+(finding Proton or a Steam runtime, the writable overlay, the per-game home)
+lives in romm-shelf's Python. An AppImage carries that with the game. It stays as
+light as the archive: one executable file, run in place from its squashfs, with
+nothing unpacked or installed.
+
+- **One file, run in place.** `<name>.AppImage` is our runtime followed by the
+  game's squashfs. Running it runs the game: it mounts the squashfs and starts
+  `AppRun` from it. Nothing is extracted. In RomM it lives on the `linux` or
+  `win` platform, as the archive does now.
+- **Our own runtime.** A fork of AppImage's type-2 runtime, still a static ELF
+  with the usual `--appimage-extract`, `--appimage-offset` and `--appimage-mount`,
+  so ordinary AppImage tools still work on it. What the fork changes:
+  - **No setuid needed.** It mounts with `fusermount3` as usual. Where that
+    can't work, it mounts inside a user namespace and then drops back to the
+    user's own uid before starting `AppRun`. That case is a process with
+    `NoNewPrivs`, such as anything Steam starts on NixOS, because NixOS runs the
+    Steam client inside bwrap. Tested 2026-11-13 under `setpriv --no-new-privs`:
+    the archive mounted, an overlay write landed in the upper layer, and the
+    game ran as the real uid.
+  - **The files belong to the user.** The archive is root-owned (`mksquashfs
+    -all-root`), so the runtime presents it as the running user (`uid=`/`gid=`).
+    Otherwise the overlay copies root-owned folders up and the game can't write
+    into them.
+  - **Multi-threaded FUSE.** It uses the low-level, multi-threaded
+    `squashfuse_ll` path, as `play` does now: BotW's 43k shader files load in
+    6.2 s instead of 11.3 s.
+  - **The mount outlives the game.** The FUSE daemon stays up until the game's
+    whole process tree has exited. Steam's "Exit game" can't pull the mount from
+    under a game that is still writing (the SIGBUS of § Distribution).
+- **A squashfs built for loading fast.** The settings are chosen for load time,
+  not size. zstd's decompression speed hardly depends on its level, so the level
+  stays highest. The block size is chosen by benchmark: today's 1 MiB blocks
+  compress best, but smaller ones are cheaper when a game reads many small files.
+  Generated caches stay out (`cache`). The archive stays deterministic: root-owned,
+  zeroed timestamps.
+- **One `AppRun` for every game.** A POSIX shell script, the same file in every
+  AppImage, copied in by `native pack` from `src/romm_shelf/apprun/AppRun`. It
+  reads the manifest from `$APPDIR`, picks a runtime, sets up the writable
+  overlay and the per-game home with the host's bwrap (SteamOS ships 0.12;
+  `--overlay` needs 0.9), and runs the program. It never talks to RomM. Before
+  the game starts it asks romm-shelf's game service to sync, if romm-shelf is
+  installed (§ The game service).
+- **Where the game's state goes.** `AppRun` works out every per-game folder
+  itself from the game's platform and file name, under
+  `${XDG_DATA_HOME:-~/.local/share}/romm-shelf/`. It is the same for every run,
+  whether started from Steam, by double-click or through `play`:
+
+  ```
+  overlays/<platform>/<name>/upper/   writes next to the program (as today)
+  profiles/<platform>/<name>/         the per-game home, bound over $HOME or
+                                      Wine's steamuser folder (was saves/<platform>/<name>/profile/)
+  proton/<name>/                      Proton's compatdata, Wine's prefix in pfx/ (as today)
+  ```
+
+  Nothing has to pass `AppRun` a path, so the game service's interface stays
+  small. romm-shelf's save adapter resolves the manifest's paths to the same
+  folders. `ROMM_SHELF_OVERLAY`, `ROMM_SHELF_PROFILE` and `ROMM_SHELF_PREFIX`
+  override them, for tests and the streaming image only.
+- **Runtimes: the host's first, then `/nix`.** The manifest's
+  `romm-shelf.runtime` picks one from a fixed catalog (`linux` and `proton` to
+  start). `AppRun` resolves it in this order:
+  1. **From the host, found automatically, in today's order.** For `proton`:
+     Steam's Proton Experimental, then the newest installed Proton, run in the
+     Steam Linux Runtime its `toolmanifest.vdf` asks for. For `linux`: no wrapper
+     when Steam already supplied a runtime, then `steam-run`, then a Steam Linux
+     Runtime, then run directly.
+  2. **From `/nix`.** The runtime is a locked flake output that Nix builds or
+     downloads. `--nix` as the first argument (`Game.AppImage --nix`), or
+     `ROMM_SHELF_NIX=1`, makes this the default instead of the fallback.
+- **One standard lockfile.** romm-shelf ships one runtime flake
+  (`runtimes/flake.nix` and its `flake.lock`). A game names a fixed revision of
+  it, such as `github:traverseda/romm-shelf/<rev>?dir=runtimes#proton`, so its
+  runtime is exactly pinned. Every game packed against the same revision gets
+  the same store paths, so one copy of each runtime serves them all. Games are
+  never updated for a new runtime. A new revision is cut only when a runtime has
+  to change, and older games keep their pin. The closures are what the `proton`
+  and `steam-runtime` packs carry today.
+- **The game describes itself.** Everything needed to show, run and sync the
+  game is inside the AppImage, so it doesn't depend on RomM's metadata:
+  - `.ludusavi.yaml`, as now: `program`, `args`, `workdir`, the save paths
+    tagged `save`, `cache` and `metadata`, plus the new `runtime`.
+  - `.DirIcon` and `<id>.desktop`, as the AppImage format expects, so desktop
+    menus and file managers show it properly.
+  - Artwork: `.romm-shelf/cover.png`, a small portrait image (Steam's 600×900
+    grid), and `.romm-shelf/background.png`, a large wide one (Steam's hero).
+    The Steam shortcut's artwork comes from these, and `native pack --upload`
+    sets RomM's cover from `cover.png`.
+- **romm-shelf's part.**
+  - The game syncs itself through the game service, however it was started, so
+    `play` for a packaged game only runs the AppImage and syncs nothing itself.
+    Otherwise the saves would sync twice. Whether a Steam shortcut should run the
+    AppImage directly instead of `play` is open (todo.md).
+  - When romm-shelf isn't installed, the game runs without sync, as `native run`
+    does today.
+  - romm-shelf reads the manifest and the artwork without running the game: it
+    finds the squashfs with `--appimage-offset` and reads it with `unsquashfs -o`.
+  - `get` sets the executable bit, which RomM's download loses.
+- **Windows games** use the same format, `AppRun` and runtime. Their manifest
+  names the `proton` runtime.
+
+### The game service
+
+*Decided 2026-11-13 (owner): a game asks romm-shelf to sync its saves over
+D-Bus. The service is built (2026-11-14, `games.py`, run by `romm-shelf serve`);
+`play` calls it (2026-11-14); no `AppRun` does yet.*
+
+The game service is how a game asks romm-shelf to sync its saves: pull them
+before it starts, and push them once it has gone. Steam's "Exit game" kills the
+game's whole process tree, so nothing inside that tree can be trusted to push
+afterwards. The service runs outside the tree and watches it instead, which is
+the job `/api/hook/playing` did before it. It uses D-Bus rather than HTTP because:
+- The session bus can start romm-shelf when the game first calls.
+- Only the user's own programs can reach it, and it needs no port.
+- The name either exists or it doesn't, so a game can tell whether romm-shelf is
+  installed.
+
+**The service never launches games** (owner, 2026-11-14). Whatever Steam (or the
+UI) starts `exec`s into the game itself: `AppRun`, or `play`. The game must stay
+in the process tree Steam launched. Gamescope shows only that app's windows,
+Steam Input picks its layout by it (§ Controller rule), "Exit game" kills that
+tree, and the game needs the environment it was started with: display, audio,
+`SteamGameId`, the overlay's `LD_PRELOAD`. A game started by the service would
+lose all of these, and an AppImage would need romm-shelf in order to run. The
+service gets what it needs without being the parent: `proctree.wait` follows the
+game, and `running` keeps it to one copy. The UI starts a game as its own child,
+in a `systemd-run --user --scope`, and that game calls `Start` like any other.
+
+Any game file can call it, not only an AppImage. The service matches the path the
+way the library does, so `play` can use the same call later for emulator games.
+
+- **Names.** It is on the session bus. The bus name is
+  `io.github.traverseda.RommShelf`, the object
+  `/io/github/traverseda/RommShelf`, and the interface
+  `io.github.traverseda.RommShelf.Games1`. Every AppImage carries a frozen
+  `AppRun` that calls this interface, so it never changes incompatibly. Members
+  can be added; an incompatible change is a new interface, `Games2`, and the
+  service keeps answering `Games1`. Members:
+
+  ```
+  Start(s path, u pid) -> (s status, x rom_id)
+  Running()            -> (a(sxu) games)       # path, rom_id, pid of each watched game
+  ```
+
+- **`Start(path, pid)`** is called once, just before the game starts.
+  - `path` is the game's file: `$APPIMAGE` for an AppImage, or the ROM's path.
+  - `pid` is the process that is about to become the game. `AppRun` passes its
+    own pid (`$$`) and then `exec`s the game, so that pid lasts as long as the
+    game does. A client such as `busctl` exits right after the call, which is
+    why the bus's own caller pid can't be used.
+  - The service accepts `pid` only if it runs as the caller's uid and is an
+    ancestor of the calling process (it walks `/proc` from the caller's pid
+    up). A pid it can't find, for example from another pid namespace, gets
+    `org.freedesktop.DBus.Error.InvalidArgs`.
+  - The service matches `path` to a RomM ROM, pulls that game's saves, starts
+    watching `pid`, and answers. `path` has to be under `roms/` (as given, or
+    with symlinks resolved), which gives its system and name. Within the
+    deadline there is no time to fetch the whole library, so the launch index
+    (§ Offline) is read backwards for a candidate ROM id. Then RomM is asked for
+    that one ROM, and the match is made against RomM's answer, never against the
+    index. With no index entry it falls back to a library match by path. Hash
+    matching (§ Library matching) isn't done here yet.
+  - `Start` prepares nothing: no unpacking or moving of files. That stays with
+    the caller (`play`'s preparation, the AppImage's own runtime).
+  - The answer's `status` says what happened. Every status is an ordinary
+    answer, not a D-Bus error, so a shell script can read it from `busctl`'s
+    output:
+    - `synced`: the pull's local work all happened. The game starts.
+    - `unmatched`: the file isn't a RomM ROM. The game starts without sync, and
+      nothing is watched. `rom_id` is 0.
+    - `offline`: the pull failed or missed its deadline, and nothing was
+      written. The game starts with the saves on this device. If the ROM was
+      found, the game is watched and the push still happens on exit. If RomM
+      couldn't be reached to find it, `rom_id` is 0 and nothing is watched.
+      Either way a push that doesn't happen is made up by the background sync.
+    - `running`: a game for the same file, or the same ROM, is already being
+      watched and is alive. The caller exits without starting a second copy.
+      This replaces `play`'s per-game lock for anything that goes through the
+      service. Steam can start a shortcut twice in quick succession. Only a
+      watched game counts, so an unmatched game, or one whose ROM couldn't be
+      found, never blocks a second one.
+- **How long the game waits is romm-shelf's decision.** The service owns the
+  only deadline: it answers `Start` within `start_deadline` seconds
+  (`ROMM_SHELF_START_DEADLINE`, default 2). `AppRun` sets none of its own and
+  waits for the answer.
+  - **Pulled ahead of time.** The background service keeps installed games'
+    saves current: after waking, when the network comes back, when a game is
+    installed, and when the UI shows it. The pull at `Start` then usually finds
+    nothing new, and answering takes about as long as one request to RomM.
+  - **Nothing is written once the game may have started.** A pull at `Start`
+    is an ordinary targeted sync (`restore_unlisted` on, as for `play`), run
+    through a gate (`execute.Gate`) in three phases:
+    1. **Fetch.** Every download is fetched into memory. Fetching records
+       nothing in RomM: `download_save` is called with `optimistic=False`, and
+       RomM 5.4.1 sets the device's baseline only for an optimistic download
+       or a `confirm_download` (checked in `endpoints/saves.py`).
+    2. **Local.** If every fetch worked and the gate is still open, all of the
+       game's local reads and writes happen together under the gate's lock:
+       backups, writes, and reading the files an upload will send. If any
+       fetch failed, none of them happen, not even the downloads that worked.
+       A game's saves are written together or not at all.
+    3. **Send.** Uploads, `confirm_download` and the end of RomM's sync
+       session. These touch nothing local, so they run after `Start` has
+       answered.
+
+    `Start` answers as soon as phase 2 is over, so the game waits for its files,
+    not for the uploads. At the deadline the gate is closed. Closing waits for
+    a phase 2 already under way, and a phase 2 that hasn't begun never will.
+    The answer is then `offline`, and the device's baseline in RomM is
+    unchanged, because nothing was confirmed. On exit, the push sees that both
+    this device and RomM changed since the baseline. RomM's
+    `compare_save_state` calls that a conflict (§ Conflicts), which keeps both
+    rather than overwriting. If the pull wrote after the game had loaded the
+    old save, the push would instead look like an ordinary local change and
+    overwrite the newer save in RomM without warning.
+  - The push on exit waits for the pull to finish, phase 3 included, so the
+    two never run over each other. Syncs are serialized in any case
+    (`SYNC_LOCK`).
+- **Pushing.** The service waits for `pid` and everything it started to exit
+  (`proctree.wait`: a pid with its start time, descendants collected while
+  their parent lives), then syncs that ROM with reason `game-end`. A clean exit
+  and a SIGKILLed tree are handled the same way. Nothing tells the service the
+  game has ended; it finds out by watching.
+- **No state.** What the service is watching lives only in its memory. If the
+  service restarts while a game runs, that game's push is lost. The background
+  sync pushes it later, as for any save that missed its push.
+- **Activation.** The `background-sync` patch installs the activation file
+  next to the user unit. Patches only converge, so it stays until removed by
+  hand, like the unit:
+
+  ```
+  # ~/.local/share/dbus-1/services/io.github.traverseda.RommShelf.service
+  [D-BUS Service]
+  Name=io.github.traverseda.RommShelf
+  Exec=<romm-shelf> serve
+  SystemdService=romm-shelf.service
+  ```
+
+  `romm-shelf serve` (the background service) owns the name. A game's call
+  starts the unit if it isn't running.
+- **How `AppRun` calls it.** With `busctl`, which comes with systemd. On NixOS
+  it is under `/run/current-system/sw/bin`, and Steam's sandbox binds `/run` and
+  shares the host's pid namespace (checked 2026-11-13). The call happens before
+  `AppRun` starts bwrap, so the pid is the host's.
+
+  ```sh
+  splash "Checking for new saves…" & splash=$!   # see below
+  out=$(busctl --user --timeout=infinity call io.github.traverseda.RommShelf \
+        /io/github/traverseda/RommShelf io.github.traverseda.RommShelf.Games1 \
+        Start su "$APPIMAGE" "$$" 2>/dev/null)   # prints: sx "synced" 2998
+  kill $splash
+  case $out in
+    *'"running"'*) exit 0 ;;
+  esac
+  exec bwrap …   # any other answer, or no answer: start the game
+  ```
+
+  When romm-shelf isn't installed, the call fails at once: "The name is not
+  activatable", in 4 ms (measured 2026-11-13). The game then starts without
+  sync, and `AppRun` says so on stderr. Any other error does the same. A
+  failed sync never stops a game from starting.
+- **"Checking for new saves".** While `Start` is waiting, the player sees a
+  screen saying so, not a blank "launching". It is drawn on the game's side, by
+  a small program in the AppImage that `AppRun` starts. In Game Mode, gamescope
+  only shows windows that belong to the app Steam launched, so a window opened
+  by the service would never appear. The screen uses the AppImage's own
+  `background.png`, with the game's name and the message over it. It closes
+  when the answer comes. It only appears if the answer takes longer than about
+  300 ms, so a fast check doesn't flash a window.
+- **From the command line.** `busctl` is the client for the service itself.
+  The sync it does is the same as `romm-shelf sync --rom <rom>`, which has
+  `--plan`. `romm-shelf status` lists `Running()`.
+
 ## Native games
 
 *Status: tentatively approved 2026-11-06; folder ROMs from 2026-11-07; changed
@@ -998,7 +1290,9 @@ alternatives. An emulator added this way (Eden, for Switch) is one patch
 Windows games, run through `steam-run` or the Steam Linux Runtime instead of
 Proton. The two existing Linux folder ROMs were repacked as squashfs; on the Deck
 both launch from Steam shortcuts and sync their saves (owner, 2026-11-13). Open
-decisions are in todo.md.*
+decisions are in todo.md. Decided 2026-11-13 to become AppImages; see
+§ Packaged games. This section describes the squashfs archive the code runs
+today.*
 
 A static recompilation is a native Linux game built from the user's own game
 files: no emulator, ROM or RetroDECK component. Two work so far: TotK Recomp on

@@ -129,6 +129,16 @@ def remember(matched: Iterable[tuple[LocalRom, Rom]]) -> None:
         pass
 
 
+def lookup(system: str, name: str) -> int | None:
+    """The ROM id last matched to roms/<system>/<name>: which ROM to ask RomM about, never an answer."""
+    try:
+        roms = json.loads(cache_file().read_text()).get("roms") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    hits = [int(i) for i, relative in roms.items() if relative == f"{system}/{name}" and i.isdigit()]
+    return hits[0] if len(hits) == 1 else None
+
+
 def recall(rom_id: int, roms_dir: Path) -> LocalRom | None:
     """The local game last matched to `rom_id`, if the launch index still points at a file there."""
     try:

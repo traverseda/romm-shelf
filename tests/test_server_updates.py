@@ -14,7 +14,7 @@ from romm_shelf.server import create_app
 def ui(settings):
     settings.credentials_path.write_text(
         json.dumps({"url": "http://example.test", "token": "t", "device_id": "d"}))
-    return TestClient(create_app(settings, ui=True, watch_sleep=False))
+    return TestClient(create_app(settings, ui=True, background=False))
 
 
 def test_updates_reports_the_appimage_and_the_packs(settings, monkeypatch):

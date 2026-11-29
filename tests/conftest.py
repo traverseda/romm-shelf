@@ -10,6 +10,14 @@ from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.romm import Rom
 
 
+@pytest.fixture(autouse=True)
+def no_running_games(monkeypatch):
+    """No game is running unless a test says so: syncs never ask the real session bus."""
+    from romm_shelf import games
+    monkeypatch.setattr(games, "running_rom_ids", lambda bus="SESSION": set())
+    monkeypatch.setattr(games, "_here", None)  # a test's own game service doesn't outlive it
+
+
 def touch(path: Path, data: bytes = b"dummy") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)

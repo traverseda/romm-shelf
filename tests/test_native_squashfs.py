@@ -4,6 +4,7 @@ They differ in the runner: no Proton, but steam-run or the Steam Linux Runtime,
 and a per-game profile bound over $HOME instead of Wine's user folder.
 """
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -362,7 +363,11 @@ def test_a_dead_fuse_mount_is_unmounted_before_the_next_run(monkeypatch, tmp_pat
     mount = native.Mount(tmp_path / "game.squashfs", tmp_path / "lower", ("squashfuse",),
                          ("fusermount3", "-u", str(tmp_path / "lower")))
     calls = []
-    monkeypatch.setattr(native.subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
+    def record(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(native.subprocess, "run", record)
 
     real_stat = native.os.stat
 

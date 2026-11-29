@@ -127,6 +127,10 @@ class Settings(BaseSettings):
     ui_port: int = 8766
     """The UI's server on 127.0.0.1, running while `romm-shelf ui` does."""
 
+    start_deadline: float = 2.0
+    """Seconds the game service lets a game wait for its saves (design.md § The game service).
+    A pull that isn't written by then writes nothing; the game starts with this device's saves."""
+
     device_name: str = "romm-shelf"
     device_hostname: str = socket.gethostname()
     """Used with the platform to make device registration idempotent on the server."""

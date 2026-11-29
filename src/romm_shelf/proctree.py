@@ -31,6 +31,31 @@ def _alive(pid: int, start: int, proc: Path = PROC) -> bool:
     return stat is not None and stat[1] not in ("Z", "X") and stat[2] == start
 
 
+def start_time(pid: int, proc: Path = PROC) -> int | None:
+    """When a live process started (clock ticks since boot), or None if it's gone."""
+    stat = _stat(pid, proc)
+    return stat[2] if stat is not None and stat[1] not in ("Z", "X") else None
+
+
+def alive(pid: int, start: int, proc: Path = PROC) -> bool:
+    """Whether the process that started at `start` still runs as `pid`."""
+    return _alive(pid, start, proc)
+
+
+def is_ancestor(pid: int, of: int, proc: Path = PROC) -> bool:
+    """Whether `pid` is `of` or one of its ancestors."""
+    seen: set[int] = set()
+    while of > 0 and of not in seen:
+        if of == pid:
+            return True
+        seen.add(of)
+        stat = _stat(of, proc)
+        if stat is None:
+            return False
+        of = stat[0]
+    return False
+
+
 def _children(parents: set[int], proc: Path = PROC) -> dict[int, int]:
     """{pid: start time} of every live process whose parent is in `parents`."""
     found = {}
@@ -41,10 +66,12 @@ def _children(parents: set[int], proc: Path = PROC) -> dict[int, int]:
     return found
 
 
-def wait(pid: int, poll: float = 0.2, proc: Path = PROC) -> None:
-    """Return once `pid` and every descendant seen while it ran have exited."""
+def wait(pid: int, poll: float = 0.2, proc: Path = PROC, start: int | None = None) -> None:
+    """Return once `pid` and every descendant seen while it ran have exited.
+
+    With `start`, only the process that started then counts: a reused pid is already gone."""
     stat = _stat(pid, proc)
-    if stat is None:
+    if stat is None or (start is not None and stat[2] != start):
         return
     watched = {pid: stat[2]}
     while True:

@@ -379,64 +379,99 @@ def prepare_moves(plan: RunPlan) -> None:
     for source, target in plan.copies:
         if not source.exists() or (target.exists() and any(target.iterdir())):
             continue
+        logger.info("launch: copy {} -> {}", source, target)
         target.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, target, dirs_exist_ok=True, symlinks=True)
     for source, target in plan.moves:
         if not source.exists() or target.exists():
             continue
+        logger.info("launch: move {} -> {}", source, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(target))
 
 
-def _clear_dead_mount(mount: Mount) -> None:
+def _clear_dead_mount(mount: Mount) -> bool:
     """Unmount a FUSE mount whose process is gone, as a killed run leaves it.
 
     A dead FUSE mount fails every access with ENOTCONN, so nothing can mount over it until it is
-    unmounted. A live mount (the game already running) answers, and is left alone."""
+    unmounted. A live mount (the game already running) answers, and is left alone. True when one was
+    taken down, which the caller reports: it means an earlier run died."""
     try:
         os.stat(mount.target)
     except FileNotFoundError:
-        return
+        return False
     except OSError:
-        subprocess.run(list(mount.unmount), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       check=False, env=tool_env())
+        logger.warning("launch: {} is a dead mount from an earlier run; unmounting it", mount.target)
+        result = subprocess.run(list(mount.unmount), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                check=False, env=tool_env(), text=True)
+        if result.returncode:
+            logger.warning("launch: unmounting {} failed (exit {}): {}",
+                           mount.target, result.returncode, (result.stdout or "").strip())
+        return True
 
 
 def prepare(plan: RunPlan) -> None:
     """Write the seed and launch files. The caller applies plan.patches after this."""
     prepare_moves(plan)
     for path in plan.dirs:
+        if not path.is_dir():
+            logger.debug("launch: make dir {}", path)
         path.mkdir(parents=True, exist_ok=True)
     for mount in plan.mounts:
         _clear_dead_mount(mount)
         mount.target.mkdir(parents=True, exist_ok=True)
         if mount.workdir is not None:
             if mount.workdir.exists():
+                logger.debug("launch: clear the overlay workdir {}", mount.workdir)
                 _make_removable(mount.workdir)
                 shutil.rmtree(mount.workdir, ignore_errors=True)
             mount.workdir.mkdir(parents=True, exist_ok=True)
     for path, data in {**plan.seed, **plan.files}.items():
+        logger.debug("launch: write {} ({} bytes)", path, len(data))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     for path, target in plan.links.items():
+        logger.debug("launch: link {} -> {}", path, target)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_symlink():
             path.unlink()
         path.symlink_to(target)
 
 
+def tool_version(program: str) -> str:
+    """Where a helper came from and what version it is, for the launch log.
+
+    SteamOS ships no squashfuse and its bwrap predates some options, so which binary answered and
+    what it reports is usually the first fact needed to explain a mount that failed. Never raises:
+    a helper with no `--version` is itself worth recording."""
+    found = shutil.which(program) or program
+    try:
+        result = subprocess.run([found, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=5, env=tool_env(), text=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{found} (--version: {e})"
+    line = next((line for line in (result.stdout or "").splitlines() if line.strip()), "")
+    return f"{found} {line}".strip()
+
+
 def _mount(mount: Mount, timeout: float = 15, stderr=None) -> subprocess.Popen:
+    logger.info("launch: {}: {}", mount.describe(), " ".join(map(str, mount.command)))
+    started = time.monotonic()
     process = subprocess.Popen(list(mount.command), stdout=subprocess.DEVNULL,
                                stderr=stderr or subprocess.DEVNULL, env=tool_env())
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if os.path.ismount(mount.target):
+            logger.info("launch: {} up in {:.2f}s with {}", mount.describe(), time.monotonic() - started,
+                        tool_version(str(mount.command[0])))
             return process
         if process.poll() is not None:
-            raise RuntimeError(f"{mount.describe()} failed (exit {process.returncode})")
+            raise RuntimeError(f"{mount.describe()} failed (exit {process.returncode}); "
+                               f"{tool_version(str(mount.command[0]))}")
         time.sleep(0.05)
     process.terminate()
-    raise RuntimeError(f"{mount.describe()} timed out")
+    raise RuntimeError(f"{mount.describe()} timed out after {timeout:.0f}s; "
+                       f"{tool_version(str(mount.command[0]))}")
 
 
 class AlreadyRunning(Exception):
@@ -468,8 +503,13 @@ def _run_game(plan: RunPlan, output: TextIO | None, keep: tuple[int, ...] = ()) 
     child = subprocess.Popen([str(plan.program), *plan.args], cwd=plan.cwd, env=host_env(plan.env),
                              stdout=output, stderr=subprocess.STDOUT if output is not None else None,
                              pass_fds=keep)
+    logger.info("launch: started pid {} in {}: {} {}", child.pid, plan.cwd, plan.program,
+                " ".join(shlex.quote(a) for a in plan.args))
+    if plan.env:
+        logger.debug("launch: env {}", ", ".join(f"{k}={v}" for k, v in sorted(plan.env.items())))
 
     def forward(signum, _frame) -> None:
+        logger.info("launch: signal {} to pid {}", signum, child.pid)
         try:
             child.send_signal(signum)
         except OSError:
@@ -480,7 +520,12 @@ def _run_game(plan: RunPlan, output: TextIO | None, keep: tuple[int, ...] = ()) 
     if threading.current_thread() is threading.main_thread():
         previous = {sig: signal.signal(sig, forward) for sig in wanted}
     try:
-        return child.wait()
+        code = child.wait()
+        if code < 0:
+            logger.warning("launch: pid {} died on signal {}", child.pid, -code)
+        else:
+            logger.info("launch: pid {} exited {}", child.pid, code)
+        return code
     finally:
         for sig, handler in previous.items():  # the push that follows must not be interrupted either
             signal.signal(sig, signal.SIG_IGN if handler in (signal.SIG_DFL, signal.default_int_handler) else handler)
@@ -497,8 +542,13 @@ def launch(plan: RunPlan, output: TextIO | None = None, keep: tuple[int, ...] = 
         return _run_game(plan, output, keep)
     finally:
         for mount, process in reversed(mounted):
-            subprocess.run(list(mount.unmount), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=False, env=tool_env())
+            result = subprocess.run(list(mount.unmount), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, check=False, env=tool_env(), text=True)
+            if result.returncode:
+                logger.warning("launch: unmounting {} failed (exit {}): {}", mount.target,
+                               result.returncode, (result.stdout or "").strip())
+            else:
+                logger.debug("launch: unmounted {}", mount.target)
             if process.poll() is None:
                 process.terminate()
                 try:

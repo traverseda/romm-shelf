@@ -12,10 +12,10 @@ from threading import RLock
 
 from loguru import logger
 
-from romm_shelf import slots
+from romm_shelf import games, slots
 from romm_shelf.adapters import Adapter, DiscReader, LocalSave
 from romm_shelf.auth import Session
-from romm_shelf.execute import STATE_LABEL, Step, _root_for, backup, plan_saves, plan_states, run
+from romm_shelf.execute import STATE_LABEL, Gate, Step, _root_for, backup, plan_saves, plan_states, run
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom, match, remember, scan_local
 from romm_shelf.romm import Rom, RommClient
@@ -73,11 +73,16 @@ def sync_roms(
     session: Session, client: RommClient, layout: RetroDeckLayout, adapters: list[Adapter],
     rom_ids: list[int] | None, *, plan_only: bool = False, restore: bool = False, states: bool = True,
     remote: list[Rom] | None = None, progress: Callable[[SyncResult, Step, str | None], None] | None = None,
+    gate: Gate | None = None,
 ) -> SyncResult:
     """Sync saves and states for some ROMs (None means every ROM on the device).
 
     progress(result, step, error) is called after each step; result.steps holds the whole plan.
+    `gate` is for one game's pull before it runs (execute.Gate): its local files change together,
+    and only while the gate is open.
     """
+    if gate is not None and (rom_ids is None or len(rom_ids) != 1):
+        raise ValueError("a gated sync is one game's")
     with SYNC_LOCK:
         remote = list(remote if remote is not None else client.roms())
         m = match(scan_local(layout.roms), remote)
@@ -153,8 +158,9 @@ def sync_roms(
             if progress:
                 progress(result, step, error)
 
-        for session_id, steps in sessions:
-            run(steps, client, device_id=session.device_id, layout=layout, session_id=session_id, on_step=on_step)
+        for session_id, steps in sessions:  # one game is one session, so a gate covers all of it
+            run(steps, client, device_id=session.device_id, layout=layout, session_id=session_id,
+                on_step=on_step, gate=gate)
         return result
 
 
@@ -198,6 +204,8 @@ def switch_slot(
     say = progress or (lambda line: None)
     name = rom.name or rom.fs_name_no_ext
     device = session.device_id
+    if not plan_only and rom.id in games.running_rom_ids():
+        raise SwitchFailed(f"{name} is running; close it first")
     with SYNC_LOCK:
         remote = list(remote if remote is not None else [rom])
         matched = [(l, r) for l, r in match(scan_local(layout.roms), remote).matched if r.id == rom.id]

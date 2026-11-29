@@ -21,7 +21,7 @@ from romm_shelf.emulators import runtime_dir
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom, match, name_matches, recall, remember, scan_local
 from romm_shelf.romm import Rom
-from romm_shelf import bios, media, mods, native, packs, patches, player, proton, slots, steam, steamapps
+from romm_shelf import bios, games, media, mods, native, packs, patches, player, proton, slots, steam, steamapps
 from romm_shelf import update as updater
 from romm_shelf.service import rom_for_path, sync_roms
 from romm_shelf.sync import inventory, negotiate_payload
@@ -66,6 +66,12 @@ def status():
     typer.echo(f"saves:    {layout.saves}")
     typer.echo(f"states:   {layout.states}")
     typer.echo("adapters: " + ", ".join(a.name for a in load_adapters()))
+    running = games.running_games()
+    if running is None:
+        typer.echo("games:    game service not running")
+    else:
+        typer.echo(f"games:    {len(running)} running" + "".join(
+            f"\n  pid {pid:>7}  ROM {rom_id:>6}  {path}" for path, rom_id, pid in running))
 
 
 @app.command()
@@ -401,9 +407,11 @@ def _installed(rom_id: int):
             raise typer.BadParameter(f"ROM {rom_id}: RomM is unreachable and no local copy is known ({e})") from e
         logger.warning("RomM is unreachable: running {} from the local copy; saves stay local", local.name)
         return context, local, None
+    logger.debug("play {}: RomM calls it {}; scanning {} for it", rom_id, rom.fs_name, layout.roms)
     local = next((l for l, _ in match(scan_local(layout.roms), [rom]).matched), None)
     if local is None:
-        raise typer.BadParameter(f"ROM {rom_id} is not on this device")
+        raise typer.BadParameter(f"ROM {rom_id} ({rom.fs_name}) is not installed here: no file under "
+                                 f"{layout.roms} matches it. Install it with `romm-shelf get {rom_id}`")
     remember([(local, rom)])
     return context, local, rom
 
@@ -413,25 +421,31 @@ def _run_plan(settings: Settings, layout, local) -> native.RunPlan:
         return player.run_plan(settings, layout, local)
     except player.NotPlayable as e:
         raise typer.BadParameter(str(e))
+    except FileNotFoundError as e:  # a helper the tools pack provides isn't installed here
+        logger.error("no run plan for {}: {}", local.name, e)
+        raise typer.BadParameter(str(e))
 
 
-def _hand_off_push(settings: Settings, rom_id: int) -> None:
-    """Ask the background service to push this game's saves once this process tree has exited.
-
-    Steam's "Exit game" signals everything it started and SIGKILLs what's left soon after, so the
-    push after the game can't rely on this process (proctree.py). Without the service, `play`'s
-    own push is all there is."""
-    import httpx
-
-    url = f"http://127.0.0.1:{settings.port}/api/hook/playing"
-    try:
-        res = httpx.post(url, params={"rom_id": rom_id, "pid": os.getpid()}, timeout=2)
-        if res.is_success:
-            logger.debug("play {}: background service pushes the saves after the game", rom_id)
-        else:
-            logger.warning("background service can't watch the game ({}): only play pushes", res.status_code)
-    except httpx.HTTPError:
-        logger.warning("background service not running: only play pushes the saves")
+def _start_game(local: LocalRom, rom_id: int) -> None:
+    """Tell the game service this game is starting (design.md § The game service): it pulls the
+    saves, then watches this process and everything it starts, and pushes once they have all
+    exited. Steam's "Exit game" can kill `play` first; the service, outside Steam's tree, isn't.
+    No answer never stops the game: its saves stay here and the background sync takes them."""
+    answer = games.start(str(local.path), os.getpid())
+    if answer is None:
+        logger.warning("play {}: the game service can't be reached; saves are not synced", rom_id)
+        return
+    status, found = answer
+    if status == games.RUNNING:
+        logger.warning("play {}: already running; not starting it twice", rom_id)
+        raise typer.Exit(1)
+    if status == games.OFFLINE:
+        logger.warning("play {}: saves not pulled (RomM unreachable or too slow); "
+                       "running with this device's saves", rom_id)
+    elif status == games.UNMATCHED:
+        logger.warning("play {}: the game service doesn't know {}; saves are not synced", rom_id, local.path)
+    else:
+        logger.info("play {}: saves pulled (ROM {})", rom_id, found)
 
 
 @app.command()
@@ -439,7 +453,8 @@ def play(
     rom_id: int,
     plan: Annotated[bool, typer.Option("--plan", help="Print what would run; change nothing")] = False,
 ):
-    """Run an installed game: pull its saves, run it, push its saves. What its Steam shortcut runs."""
+    """Run an installed game; the game service pulls its saves first and pushes them after.
+    What its Steam shortcut runs."""
     log = None
     sink = None
     path = None
@@ -463,42 +478,27 @@ def play(
     try:
         (settings, session, client, layout), local, rom = _installed(rom_id)
         name = rom.name or rom.fs_name_no_ext if rom is not None else local.path.stem or local.name
-        remote = [rom] if rom is not None else None  # the sync only looks at this game
         run = _run_plan(settings, layout, local)
         if plan:
             for line in player.plan_lines(name, run, offline=rom is None):
                 typer.echo(line)
             return
         logger.debug("play {}: {} at {}", rom_id, local.system, local.path)
-        adapters = load_adapters()
-
-        def save_sync(restore: bool, what: str) -> None:
-            if rom is None:  # no connection: the saves stay on disk and go up next time (design.md § Offline)
-                logger.warning("RomM is unreachable: not {}; saves stay local", what)
-                return
-            try:  # no network mustn't stop the game: its saves stay on disk and sync next time
-                result = sync_roms(session, client, layout, adapters, [rom_id], restore=restore, remote=remote)
-                if result.failed:
-                    logger.warning("{}: {} of {} steps failed", what, result.failed, len(result.steps))
-            except Exception as e:
-                logger.warning("{} failed: {}", what, e)
-
+        for line in player.plan_lines(name, run, offline=rom is None):  # the run's own shape, on record
+            logger.debug("play {}: {}", rom_id, line)
         # Move generated data to the per-device overlay before the sync reads the new paths.
         native.prepare_moves(run)
-        save_sync(True, "pulling saves")
+        _start_game(local, rom_id)
         native.prepare(run)
         for patch in run.patches:  # the emulator's first setup: its default is copied, now patch it
             failed = [r for r in patches.apply(settings, patch) if r.status == "failed"]
             if failed:
                 logger.error("patch {} failed: {}", patch, "; ".join(r.describe() for r in failed))
                 raise typer.Exit(f"patch {patch} failed: {'; '.join(r.describe() for r in failed)}")
-        if rom is not None:
-            _hand_off_push(settings, rom_id)
         # A Steam launch's stderr goes nowhere: keep the program's own output in the log.
         code = native.launch(run, output=None if sys.stderr.isatty() else log,
                              keep=(lock,) if lock is not None else ())
         logger.info("play {}: exit {}", rom_id, code)
-        save_sync(False, "pushing saves")
         # A game set to be in Steam only while playing had a temporary entry; take it out again.
         key = f"{local.system}/{local.name}"
         game = steam.Game(rom_id, name, key, steam.wanted(key))
@@ -582,6 +582,8 @@ def rm(
     typer.echo("# saves kept")
     if plan:
         return
+    if rom_id in games.running_rom_ids():
+        raise typer.Exit(f"error: {rom.name or rom.fs_name_no_ext} is running; close it first")
     result = sync_roms(session, client, layout, load_adapters(), [rom_id], remote=remote)
     if result.failed:
         typer.echo("# save sync failed; not removing the game")

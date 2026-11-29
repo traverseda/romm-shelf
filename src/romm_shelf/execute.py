@@ -9,7 +9,9 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -162,66 +164,164 @@ def _write_atomic(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+class GateClosed(Exception):
+    """A gated run may no longer touch local files."""
+
+
+class Gate:
+    """Lets one game's pull touch its local save files only until the game may start.
+
+    The game service answers a game's `Start` when the pull's local work is done, or at its
+    deadline, whichever comes first (design.md § The game service). Past the deadline the game
+    may already have read its saves, so a download written then would be pushed back over a newer
+    save in RomM as if it were local progress. `close()` waits for local work already under way,
+    so once it returns nothing more is read or written. RomM's side needs no gate: a download
+    fetched with `optimistic=False` and never confirmed leaves the device's baseline unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reason: str | None = None
+        self.committed = False
+        """The run's local work all happened."""
+        self.settled = threading.Event()
+        """Set once nothing more depends on waiting: committed, or closed."""
+
+    @contextmanager
+    def hold(self):
+        """Local work for the whole run happens inside this, all of it or none."""
+        with self._lock:
+            if self._reason is not None:
+                raise GateClosed(self._reason)
+            try:
+                yield
+            finally:
+                self.committed = True
+                self.settled.set()
+
+    def close(self, reason: str) -> bool:
+        """Stop any local work not yet started. True if the run's local work happened first."""
+        with self._lock:
+            if self._reason is None and not self.committed:
+                self._reason = reason
+            self.settled.set()
+            return self.committed
+
+
+class GameRunning(Exception):
+    """The step's game is running: its files belong to it until it exits."""
+
+    def __init__(self) -> None:
+        super().__init__("skipped: the game is running; its saves sync when it exits")
+
+
 def run(
     steps: list[Step], client: RommClient, *, device_id: str, layout: RetroDeckLayout, session_id: int | None,
-    on_step: Callable[[Step, str | None], None] | None = None,
+    on_step: Callable[[Step, str | None], None] | None = None, gate: Gate | None = None,
+    running: Callable[[], set[int]] | None = None,
 ) -> tuple[int, int]:
-    """Carry out steps. on_step(step, error) is called after each one (error None on success)."""
+    """Carry out steps. on_step(step, error) is called after each one (error None on success).
+
+    Each step is fetched from RomM, then done locally (files read or written), then sent to RomM.
+    Without a gate that happens one step at a time, and a step of a game the game service is
+    watching is skipped: `running()` is asked just before the step starts and again just before
+    it touches a file. With a gate (that game's own pull), every fetch comes first, then all the
+    local work inside the gate, then everything sent: a game's saves are written together or not
+    at all, and a failed download writes none of them."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    done = failed = 0
-    for step in steps:
-        error = None
+    errors: dict[int, str] = {}
+    if gate is None:
+        if running is None:
+            from romm_shelf.games import running_rom_ids as running
+
+        def check(step: Step) -> None:
+            if step.rom.id in running():
+                raise GameRunning()
+
+        for i, step in enumerate(steps):
+            try:  # one bad file must not stop the rest
+                check(step)
+                data = _fetch(step, client, device_id, session_id)
+                check(step)  # a download can take a while: the game may have started meanwhile
+                _send(step, _local(step, data, layout, stamp), client, device_id, session_id)
+            except Exception as e:
+                errors[i] = str(e)
+            _report(step, errors.get(i), on_step)
+    else:
+        fetched: dict[int, object] = {}
+        for i, step in enumerate(steps):
+            try:
+                fetched[i] = _fetch(step, client, device_id, session_id)
+            except Exception as e:
+                errors[i] = str(e)
+        if errors:
+            gate.close(f"not written: {len(errors)} download(s) of this game failed")
+        held: dict[int, object] = {}
         try:
-            _run_one(step, client, device_id, layout, session_id, stamp)
-            done += 1
-            logger.info("ok   {}", step.describe())
-        except Exception as e:  # one bad file must not stop the rest
-            failed += 1
-            error = str(e)
-            logger.error("FAIL {}: {}", step.describe(), e)
-        if on_step:
-            on_step(step, error)
+            with gate.hold():
+                for i, step in enumerate(steps):
+                    try:
+                        held[i] = _local(step, fetched[i], layout, stamp)
+                    except Exception as e:
+                        errors[i] = str(e)
+        except GateClosed as e:
+            for i in range(len(steps)):
+                errors.setdefault(i, str(e))
+        for i, step in enumerate(steps):
+            if i not in errors:
+                try:
+                    _send(step, held[i], client, device_id, session_id)
+                except Exception as e:
+                    errors[i] = str(e)
+            _report(step, errors.get(i), on_step)
+    done, failed = len(steps) - len(errors), len(errors)
     if session_id is not None:
         client.complete_session(session_id, completed=done, failed=failed)
     return done, failed
+
+
+def _report(step: Step, error: str | None, on_step: Callable[[Step, str | None], None] | None) -> None:
+    if error is None:
+        logger.info("ok   {}", step.describe())
+    else:
+        logger.error("FAIL {}: {}", step.describe(), error)
+    if on_step:
+        on_step(step, error)
 
 
 def _root_for(path: Path, layout: RetroDeckLayout) -> Path:
     return layout.states if path.is_relative_to(layout.states) else layout.saves
 
 
-def _run_one(step: Step, client: RommClient, device_id: str, layout: RetroDeckLayout,
-             session_id: int | None, stamp: str) -> None:
+def _fetch(step: Step, client: RommClient, device_id: str, session_id: int | None) -> bytes | None:
+    """What a step needs from RomM before it touches anything here."""
+    match step.action:
+        case "download":
+            # optimistic=False: fetching records nothing; only confirm_download sets the baseline.
+            return client.download_save(step.op.save_id, device_id=device_id, session_id=session_id)
+        case "pull-state":
+            return client.download_state(step.server_state.id)
+    return None
+
+
+def _local(step: Step, data: bytes | None, layout: RetroDeckLayout, stamp: str) -> bytes | None:
+    """A step's work on this device: write what was fetched, or read what will be sent."""
     match step.action:
         case "upload" | "archive":
-            slot = step.local.slot if step.action == "upload" else None
-            data = step.local.content()
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / step.local.file_name
-                path.write_bytes(data)
-                client.upload_save(step.rom.id, path, slot=slot, emulator=step.local.emulator,
-                                   device_id=device_id, content_hash=hashlib.md5(data).hexdigest(),
-                                   session_id=session_id)
+            return step.local.content()
         case "download":
-            data = client.download_save(step.op.save_id, device_id=device_id, session_id=session_id)
             backup(step.path, _root_for(step.path, layout), stamp)
             if is_folder_save(step.op.file_name):
                 archive.replace(step.path, data)
             else:
                 _write_atomic(step.path, data)
-            client.confirm_download(step.op.save_id, device_id=device_id,
-                                    content_hash=hashlib.md5(data).hexdigest())
+            return data
         case "backup-only":
             backup(step.path, _root_for(step.path, layout), stamp)
             shutil.rmtree(step.path) if step.path.is_dir() else step.path.unlink()
         case "push-state":
-            if step.server_state:
-                client.replace_state(step.server_state.id, step.path)
-            else:
-                st = client.upload_state(step.rom.id, step.path, emulator=step.local.emulator)
-                client.set_state_labels(st.id, [*st.labels, STATE_LABEL.format(device_id), *step.labels])
+            return step.path.read_bytes()
         case "pull-state":
-            data = client.download_state(step.server_state.id)
             backup(step.path, _root_for(step.path, layout), stamp)
             _write_atomic(step.path, data)
             # States are compared by time (RomM keeps no hash for them), so a pulled
@@ -231,3 +331,30 @@ def _run_one(step: Step, client: RommClient, device_id: str, layout: RetroDeckLa
             os.utime(step.path, (ts, ts))
         case "flag":
             pass  # surfaced to the user; nothing to execute
+    return None
+
+
+def _send(step: Step, data: bytes | None, client: RommClient, device_id: str, session_id: int | None) -> None:
+    """What a step tells RomM once the local work is done: uploads, and confirming downloads."""
+    match step.action:
+        case "upload" | "archive":
+            slot = step.local.slot if step.action == "upload" else None
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / step.local.file_name
+                path.write_bytes(data)
+                client.upload_save(step.rom.id, path, slot=slot, emulator=step.local.emulator,
+                                   device_id=device_id, content_hash=hashlib.md5(data).hexdigest(),
+                                   session_id=session_id)
+        case "download":
+            # The device's baseline: what it now holds. Until this, RomM's record is unchanged.
+            client.confirm_download(step.op.save_id, device_id=device_id,
+                                    content_hash=hashlib.md5(data).hexdigest())
+        case "push-state":
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / step.path.name  # RomM pairs states on their file name
+                path.write_bytes(data)
+                if step.server_state:
+                    client.replace_state(step.server_state.id, path)
+                else:
+                    st = client.upload_state(step.rom.id, path, emulator=step.local.emulator)
+                    client.set_state_labels(st.id, [*st.labels, STATE_LABEL.format(device_id), *step.labels])

@@ -11,9 +11,9 @@ from tests.conftest import rom
 def test_the_plan_syncs_saves_around_the_run():
     run = RunPlan(Path("/emulator"), ("--fullscreen", "/rom.gba"), {}, Path("/roms/gba"), seed={})
     lines = player.plan_lines(rom(1006, "nes", "Wizardry.zip").fs_name, run)
-    assert lines[0] == "pull saves of Wizardry.zip"
+    assert lines[0] == "game service: pull saves of Wizardry.zip"
     assert "run /emulator --fullscreen /rom.gba" in lines
-    assert lines[-1] == "push saves of Wizardry.zip"
+    assert lines[-1].startswith("game service: push saves of Wizardry.zip")
 
 
 def test_a_packaged_game_launches_directly_not_through_steam(tmp_path):

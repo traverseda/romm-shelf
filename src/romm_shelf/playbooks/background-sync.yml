@@ -6,7 +6,20 @@
   gather_facts: false
   vars:
     unit_dir: "{{ lookup('env', 'XDG_CONFIG_HOME') | default(lookup('env', 'HOME') ~ '/.config', true) }}/systemd/user"
+    dbus_dir: "{{ lookup('env', 'XDG_DATA_HOME') | default(lookup('env', 'HOME') ~ '/.local/share', true) }}/dbus-1/services"
   tasks:
+    # A game calling the game service while the unit is stopped starts it (design.md § The game
+    # service). The bus hands the start to systemd, so there is still only the one service.
+    - name: The game service's D-Bus activation file
+      ansible.builtin.copy:
+        dest: "{{ dbus_dir }}/io.github.traverseda.RommShelf.service"
+        mode: "0644"
+        content: |
+          [D-BUS Service]
+          Name=io.github.traverseda.RommShelf
+          Exec={{ romm_shelf }} serve
+          SystemdService=romm-shelf.service
+
     - name: The romm-shelf user unit
       ansible.builtin.copy:
         dest: "{{ unit_dir }}/romm-shelf.service"
