@@ -60,3 +60,32 @@ def test_patches_still_apply_with_romm_down(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_context", offline)
     cli._refresh(None)  # the last mirrored copies stand; applying is local ansible-playbook
     assert "patches from RomM not refreshed" in capsys.readouterr().err
+
+
+def _ui_with_romm_down(monkeypatch, settings):
+    """The UI's server, with a library call that fails as if the wifi were out."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from romm_shelf import server
+
+    def down(self, refresh: bool = False):
+        raise httpx.ConnectError("no route to host")
+
+    settings.credentials_path.write_text(
+        json.dumps({"url": "http://127.0.0.1:9", "token": "t", "device_id": "d"}))
+    monkeypatch.setattr(server.Shelf, "library", down)
+    return TestClient(server.create_app(settings, ui=True, background=False))
+
+
+def test_a_ui_view_that_needs_romm_says_why(monkeypatch, settings):
+    """No wifi: the library view reports the cause rather than failing as a 500 (#4671773)."""
+    answer = _ui_with_romm_down(monkeypatch, settings).get("/api/library")
+    assert answer.status_code == 503
+    assert "RomM is unreachable" in answer.json()["detail"]
+
+
+def test_a_view_that_needs_nothing_still_answers_with_romm_down(monkeypatch, settings):
+    """Activity is local, so the kiosk still has something to show offline."""
+    assert _ui_with_romm_down(monkeypatch, settings).get("/api/activity").status_code == 200

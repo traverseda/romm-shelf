@@ -21,7 +21,7 @@ from typing import Annotated, Any
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
@@ -409,6 +409,16 @@ def create_app(settings: Settings | None = None, *, ui: bool = False, background
     """
     shelf = Shelf(settings or Settings())
     app = FastAPI(title="romm-shelf")
+
+    # A view that needs RomM names the reason when the network is gone, instead of failing as a 500
+    # with a traceback (the rule #d2fc1eb and #40ba97e set: the failure text reaches the user). What
+    # an offline UI should show instead is still #4671773's decision; this only stops the crash.
+    # Only RequestError is caught: a RomM answer of its own (HTTPStatusError) stays handled where it
+    # is raised, so a real 404 does not become "unreachable".
+    @app.exception_handler(httpx.RequestError)
+    def romm_unreachable(request, exc):
+        logger.warning("{} {}: RomM is unreachable: {}", request.method, request.url.path, str(exc)[:200])
+        return JSONResponse(status_code=503, content={"detail": f"RomM is unreachable: {exc}"})
 
     if background and not ui:
         games.serve(shelf.game_service())
