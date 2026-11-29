@@ -91,117 +91,143 @@ def request_sync(
     progress: Callable[[SyncResult, Step, str | None], None] | None = None,
     gate: Gate | None = None,
 ) -> SyncResult:
-    """Ask for a sync. This is the one entry point; sync_roms below is the engine it calls.
+    """Ask for a sync: the one entry point (#ae25171).
 
-    `remote` is the RomM ROMs already in hand, when the caller has them (an installed game's Play
-    and the UI's library both do). Without it the engine reads the whole library."""
+    The caller states scope, reason and mode in a SyncRequest; SyncService owns matching, save
+    slots, negotiation batching, planning and execution. `remote` is the RomM ROMs already in
+    hand - an installed game's Play and the UI's library both have some - and without it the
+    whole library gets read (the fetch-width question in todo.md)."""
     scope = "every ROM on this device" if request.scope is None else \
         "ROM " + ", ".join(str(i) for i in request.scope)
     logger.info("sync: {} ({})", request.reason, scope)
-    return sync_roms(session, client, layout, adapters, list(request.scope) if request.scope is not None else None,
-                     plan_only=request.mode == "plan", restore=request.restore, states=request.states,
-                     remote=remote, progress=progress, gate=gate)
+    return SyncService(session, client, layout, adapters).sync(request, remote=remote,
+                                                               progress=progress, gate=gate)
 
 
-def sync_roms(
-    session: Session, client: RommClient, layout: RetroDeckLayout, adapters: list[Adapter],
-    rom_ids: list[int] | None, *, plan_only: bool = False, restore: bool = False, states: bool = True,
-    remote: list[Rom] | None = None, progress: Callable[[SyncResult, Step, str | None], None] | None = None,
-    gate: Gate | None = None,
-) -> SyncResult:
-    """Sync saves and states for some ROMs (None means every ROM on the device).
+class SyncService:
+    """The one pipeline that turns what is installed here plus RomM into a plan, and runs it.
 
-    progress(result, step, error) is called after each step; result.steps holds the whole plan.
-    `gate` is for one game's pull before it runs (execute.Gate): its local files change together,
-    and only while the gate is open.
+    Matching, save-slot resolution, batching, planning and execution live in this object, so a
+    caller chooses nothing beyond its SyncRequest (#ae25171). SYNC_LOCK covers every stage: a plan
+    reads files that execution writes, so one sync per process at a time. Which process may sync
+    at all is still open, with the session bus as today's owner (#2b42966).
     """
-    if gate is not None and (rom_ids is None or len(rom_ids) != 1):
-        raise ValueError("a gated sync is one game's")
-    with SYNC_LOCK:
-        remote = list(remote if remote is not None else client.roms())
-        m = match(scan_local(layout.roms), remote)
-        if not plan_only:  # a plan changes nothing, not even the cache
-            remember(m.matched)
-        matched = [(l, r) for l, r in m.matched if rom_ids is None or r.id in rom_ids]
-        in_scope = [r for r in remote if rom_ids is None or r.id in rom_ids]
-        locals_by_id = {r.id: l for l, r in matched}
-        reader = DiscReader(client, locals_by_id)
-        inv = inventory(matched, adapters, layout, remote=in_scope, reader=reader)
-        by_emulator = {a.emulator: a for a in adapters}
-        roms_by_id = {r.id: r for r in in_scope}
 
-        def restore_to(op, adapter) -> Path | None:
-            # A save RomM has for a game that isn't installed here: save-first adapters know where it goes.
-            if not hasattr(adapter, "restore_path") or op.rom_id not in roms_by_id:
-                return None
-            return adapter.restore_path(roms_by_id[op.rom_id], layout, reader, slots.key(op.slot))
+    def __init__(self, session: Session, client: RommClient, layout: RetroDeckLayout,
+                 adapters: list[Adapter]) -> None:
+        self.session, self.client, self.layout, self.adapters = session, client, layout, adapters
+        self.by_emulator = {a.emulator: a for a in adapters}
 
-        # RomM takes at most 500 rom_ids per negotiation, so a full sync is one
-        # server session per batch; each batch carries only its own ROMs' saves.
-        # Saves of games that aren't installed count too (design.md § Finding saves from the save side).
-        ids = sorted(set(locals_by_id) | {r.id for r, _ in inv.saves} | {r.id for r, _ in inv.states})
-        # Each game's saves go up and come down under the save slot it's on (design.md § Save slots).
-        active, server_saves = resolve_slots(client, session.device_id, ids, adapters)
-        unresolved = {i: slots.candidates(server_saves.get(i, [])) for i, a in active.items() if a is None}
-        # Keeping this device's slot marks on each slot's newest save is a RomM write of its own,
-        # so it is planned here and carried out with the other steps (#12f59c6).
-        mark_steps = plan_marks(roms_by_id, [(rom_id, row) for rom_id, current in active.items()
-                                             if current is not None
-                                             for row in slots.remarks(server_saves.get(rom_id, []), current)],
-                                "untrack")
-        inv = apply_slots(inv, active)
-        ids = [i for i in ids if i not in unresolved]
-        slot_of = {i: a for i, a in active.items() if a is not None}
+    def sync(self, request: SyncRequest, *, remote: list[Rom] | None = None,
+             progress: Callable[[SyncResult, Step, str | None], None] | None = None,
+             gate: Gate | None = None) -> SyncResult:
+        """Plan a sync and, unless the request plans only, run it.
+
+        `gate` is for one game's pull before it runs (execute.Gate): its local files change
+        together, and only while the gate is open, so a gated sync must name one ROM."""
+        ids = list(request.scope) if request.scope is not None else None
+        if gate is not None and (ids is None or len(ids) != 1):
+            raise ValueError("a gated sync is one game's")
+        plan_only = request.mode == "plan"
+        with SYNC_LOCK:
+            remote = list(remote if remote is not None else self.client.roms())
+            m = match(scan_local(self.layout.roms), remote)
+            if not plan_only:  # a plan changes nothing, not even the cache
+                remember(m.matched)
+            matched = [(l, r) for l, r in m.matched if ids is None or r.id in ids]
+            in_scope = [r for r in remote if ids is None or r.id in ids]
+            locals_by_id = {r.id: l for l, r in matched}
+            reader = DiscReader(self.client, locals_by_id)
+            inv = inventory(matched, self.adapters, self.layout, remote=in_scope, reader=reader)
+            roms_by_id = {r.id: r for r in in_scope}
+
+            def restore_to(op, adapter) -> Path | None:
+                # A save RomM has for a game that isn't installed here: save-first adapters know where it goes.
+                if not hasattr(adapter, "restore_path") or op.rom_id not in roms_by_id:
+                    return None
+                return adapter.restore_path(roms_by_id[op.rom_id], self.layout, reader, slots.key(op.slot))
+
+            # Saves of games that aren't installed count too (design.md § Finding saves from the save side).
+            all_ids = sorted(set(locals_by_id) | {r.id for r, _ in inv.saves} | {r.id for r, _ in inv.states})
+            # Each game's saves go up and come down under the save slot it's on (design.md § Save slots).
+            active, server_saves = resolve_slots(self.client, self.session.device_id, all_ids, self.adapters)
+            unresolved = {i: slots.candidates(server_saves.get(i, [])) for i, a in active.items() if a is None}
+            # Keeping this device's slot marks on each slot's newest save is a RomM write of its own,
+            # so it is planned here and carried out with the other steps (#12f59c6).
+            mark_steps = plan_marks(roms_by_id, [(rom_id, row) for rom_id, current in active.items()
+                                                 if current is not None
+                                                 for row in slots.remarks(server_saves.get(rom_id, []), current)],
+                                    "untrack")
+            inv = apply_slots(inv, active)
+            scoped = [i for i in all_ids if i not in unresolved]
+            slot_of = {i: a for i, a in active.items() if a is not None}
+            sessions = self._negotiate(inv, scoped, request.restore, locals_by_id, roms_by_id, slot_of, restore_to)
+            result = SyncResult(steps=[s for _, steps in sessions for s in steps],
+                                unmatched=inv.unmatched if ids is None else [], unresolved=unresolved)
+            for rom_id, names in unresolved.items():
+                logger.warning("ROM {}: save slot unknown ({}); its saves are left alone until one is chosen",
+                               rom_id, ", ".join(map(slots.label, names)))
+            state_steps = self._states(inv, ids, locals_by_id, matched, unresolved, slot_of, request.states)
+            result.steps += state_steps
+            result.steps += mark_steps  # every RomM write shows in the plan before it happens
+            if plan_only:
+                for session_id, _ in sessions:
+                    self.client.complete_session(session_id, completed=0, failed=0)
+                return result
+            # States and slot marks are outside RomM's sync sessions; they run with the last batch.
+            sessions[-1][1].extend(state_steps)
+            sessions[-1][1].extend(mark_steps)
+
+            def on_step(step: Step, error: str | None) -> None:
+                if error:
+                    result.failed += 1
+                else:
+                    result.done += 1
+                if progress:
+                    progress(result, step, error)
+
+            for session_id, steps in sessions:  # one game is one session, so a gate covers all of it
+                run(steps, self.client, device_id=self.session.device_id, layout=self.layout,
+                    session_id=session_id, on_step=on_step, gate=gate)
+            return result
+
+    def _negotiate(self, inv: LocalInventory, ids: list[int], restore: bool, locals_by_id: dict[int, LocalRom],
+                   roms_by_id: dict[int, Rom], slot_of: dict[int, str], restore_to) -> list[tuple[int, list[Step]]]:
+        """One RomM sync session per batch of at most 500 ROM ids (#1a72f3e).
+
+        Each batch carries only its own ROMs' saves. Saves of games that aren't installed count
+        too (design.md § Finding saves from the save side)."""
         sessions: list[tuple[int, list[Step]]] = []
         for i in range(0, max(len(ids), 1), NEGOTIATE_BATCH):
-            payload = negotiate_payload(inv, adapters, device_id=session.device_id,
+            payload = negotiate_payload(inv, self.adapters, device_id=self.session.device_id,
                                         rom_ids=ids[i:i + NEGOTIATE_BATCH])
             payload.restore_unlisted = restore
-            response = client.negotiate(payload)
+            response = self.client.negotiate(payload)
             # Other slots' saves are offered as downloads too (this device never synced them): not ours.
             response.operations = [op for op in response.operations if op.slot is None
                                    or slots.split(op.slot)[0] == slot_of.get(op.rom_id, slots.DEFAULT)]
             sessions.append((response.session_id,
-                             plan_saves(response, inv, locals_by_id, by_emulator, layout,
+                             plan_saves(response, inv, locals_by_id, self.by_emulator, self.layout,
                                         restore=restore_to, roms=roms_by_id)))
-        result = SyncResult(steps=[s for _, steps in sessions for s in steps],
-                            unmatched=inv.unmatched if rom_ids is None else [], unresolved=unresolved)
-        for rom_id, names in unresolved.items():
-            logger.warning("ROM {}: save slot unknown ({}); its saves are left alone until one is chosen",
-                           rom_id, ", ".join(map(slots.label, names)))
-        state_steps: list[Step] = []
-        if states:
-            with_local = {r.id for r, _ in inv.states}
-            # Asking the server about states for every ROM is one request each, so
-            # a full sync only checks ROMs that have local states; a targeted sync
-            # (a hook, or --rom) also looks for states to pull.
-            check = with_local if rom_ids is None else with_local | (set(locals_by_id) - set(unresolved))
-            server = {rid: client.states(rid) for rid in check}
-            missing = {rid: locals_by_id[rid] for rid in check - with_local}
-            roms = {r.id: r for _, r in matched}
-            state_steps = plan_states(inv, server, session.device_id, missing=missing, roms=roms,
-                                      adapters=by_emulator, layout=layout, slot_of=slot_of)
-            result.steps += state_steps
-        result.steps += mark_steps  # every RomM write shows in the plan before it happens
-        if plan_only:
-            for session_id, _ in sessions:
-                client.complete_session(session_id, completed=0, failed=0)
-            return result
-        # States and slot marks are outside RomM's sync sessions; they run with the last batch.
-        sessions[-1][1].extend(state_steps)
-        sessions[-1][1].extend(mark_steps)
-        def on_step(step: Step, error: str | None) -> None:
-            if error:
-                result.failed += 1
-            else:
-                result.done += 1
-            if progress:
-                progress(result, step, error)
+        return sessions
 
-        for session_id, steps in sessions:  # one game is one session, so a gate covers all of it
-            run(steps, client, device_id=session.device_id, layout=layout, session_id=session_id,
-                on_step=on_step, gate=gate)
-        return result
+    def _states(self, inv: LocalInventory, ids: list[int] | None, locals_by_id: dict[int, LocalRom],
+                matched: list[tuple[LocalRom, Rom]], unresolved: dict[int, list[str]], slot_of: dict[int, str],
+                states: bool) -> list[Step]:
+        """Plan save states, which sit outside RomM's sync sessions.
+
+        Asking the server about a game's states is one request each (#1a72f3e), so a full sync only
+        checks ROMs that have local states; a targeted sync (a hook, or --rom) also looks for
+        states to pull."""
+        if not states:
+            return []
+        with_local = {r.id for r, _ in inv.states}
+        check = with_local if ids is None else with_local | (set(locals_by_id) - set(unresolved))
+        server = {rid: self.client.states(rid) for rid in check}
+        missing = {rid: locals_by_id[rid] for rid in check - with_local}
+        roms = {r.id: r for _, r in matched}
+        return plan_states(inv, server, self.session.device_id, missing=missing, roms=roms,
+                           adapters=self.by_emulator, layout=self.layout, slot_of=slot_of)
 
 
 @dataclass
