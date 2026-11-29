@@ -216,6 +216,20 @@ def test_new_slot_copies_the_saves_here(layout, remote):
     assert slots.active(slots.server_saves(client.rows, DEV)) == "kid"
 
 
+def test_the_slot_mark_is_a_step_in_the_plan(layout, remote):
+    ""#12f59c6: a RomM write the sync makes must show in the plan before it happens."""
+    client = Client([row(1, "battery", untracked=False), row(2, "@kid/battery", untracked=True),
+                     row(3, "@kid/battery", at="2026-11-02T10:00:00+00:00")])
+    planned = sync_roms(SESSION, client, layout, load_adapters(), [WIZ], plan_only=True, states=False,
+                        remote=remote)
+    marks = [(s.action, s.save_row) for s in planned.steps if s.action in ("track", "untrack")]
+    assert marks == [("untrack", 3)]  # this device is on default; its kid-slot mark moves to that slot's newest
+    assert any("untrack" in s.describe() for s in planned.steps)  # --plan prints it
+    assert client.untracked == []  # a plan writes nothing, not even a mark
+    sync_roms(SESSION, client, layout, load_adapters(), [WIZ], states=False, remote=remote)
+    assert client.untracked == [3]  # running the plan is what sends it
+
+
 def test_switch_plan_changes_nothing(layout, remote):
     client = Client([row(1, "battery"), row(2, "@kid/battery")])
     wiz = next(r for r in remote if r.id == WIZ)

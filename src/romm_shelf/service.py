@@ -1,9 +1,7 @@
 """One sync entry point shared by the CLI, the ES-DE hooks and the UI (design.md § Parity)."""
 
 import dataclasses
-import hashlib
 import shutil
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -15,7 +13,7 @@ from loguru import logger
 from romm_shelf import games, slots
 from romm_shelf.adapters import Adapter, DiscReader, LocalSave
 from romm_shelf.auth import Session
-from romm_shelf.execute import STATE_LABEL, Gate, Step, _root_for, backup, plan_saves, plan_states, run
+from romm_shelf.execute import Gate, Step, _root_for, backup, plan_marks, plan_saves, plan_states, run
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom, match, remember, scan_local
 from romm_shelf.romm import Rom, RommClient
@@ -109,8 +107,12 @@ def sync_roms(
         # Each game's saves go up and come down under the save slot it's on (design.md § Save slots).
         active, server_saves = resolve_slots(client, session.device_id, ids, adapters)
         unresolved = {i: slots.candidates(server_saves.get(i, [])) for i, a in active.items() if a is None}
-        if not plan_only:
-            _remark(client, session.device_id, active, server_saves)
+        # Keeping this device's slot marks on each slot's newest save is a RomM write of its own,
+        # so it is planned here and carried out with the other steps (#12f59c6).
+        mark_steps = plan_marks(roms_by_id, [(rom_id, row) for rom_id, current in active.items()
+                                             if current is not None
+                                             for row in slots.remarks(server_saves.get(rom_id, []), current)],
+                                "untrack")
         inv = apply_slots(inv, active)
         ids = [i for i in ids if i not in unresolved]
         slot_of = {i: a for i, a in active.items() if a is not None}
@@ -144,12 +146,14 @@ def sync_roms(
             state_steps = plan_states(inv, server, session.device_id, missing=missing, roms=roms,
                                       adapters=by_emulator, layout=layout, slot_of=slot_of)
             result.steps += state_steps
+        result.steps += mark_steps  # every RomM write shows in the plan before it happens
         if plan_only:
             for session_id, _ in sessions:
                 client.complete_session(session_id, completed=0, failed=0)
             return result
-        # States are outside RomM's sync sessions; they run with the last batch.
+        # States and slot marks are outside RomM's sync sessions; they run with the last batch.
         sessions[-1][1].extend(state_steps)
+        sessions[-1][1].extend(mark_steps)
         def on_step(step: Step, error: str | None) -> None:
             if error:
                 result.failed += 1
@@ -162,19 +166,6 @@ def sync_roms(
             run(steps, client, device_id=session.device_id, layout=layout, session_id=session_id,
                 on_step=on_step, gate=gate)
         return result
-
-
-def _remark(client: RommClient, device_id: str, active: dict[int, str | None],
-            server_saves: dict[int, list[slots.ServerSave]]) -> None:
-    """Keep the marks of slots this device left on their newest save (slots.remarks)."""
-    for rom_id, current in active.items():
-        if current is None:
-            continue
-        for save_id in slots.remarks(server_saves.get(rom_id, []), current):
-            try:
-                client.untrack_save(save_id, device_id=device_id)
-            except Exception as e:  # a mark further down still holds; try again next sync
-                logger.warning("could not move the slot mark to save {}: {}", save_id, e)
 
 
 @dataclass
@@ -199,7 +190,8 @@ def switch_slot(
     aside (backup) and, for a new one, copy them to it on RomM; mark the slot on RomM; pull
     the slot. Stopped at any point, the next sync or `play` pulls the right slot, because the
     local files are gone before the mark moves. The plan's track/untrack lists are for
-    printing: the marks are worked out again after the push, which may add a save.
+    printing: the marks are worked out again after the push, which may add a save, and they run
+    as planned steps (execute.plan_marks).
     """
     say = progress or (lambda line: None)
     name = rom.name or rom.fs_name_no_ext
@@ -242,14 +234,15 @@ def switch_slot(
         # 2. A new slot starts as a copy; an existing one replaces the local files.
         if new:
             say(f"copying saves to new slot {slots.label(target)}")
-            for r, s in inv.saves:
-                if r.id == rom.id:
-                    _upload(client, rom.id, s, slots.compose(target, s.slot), device)
-            for r, s in inv.states:
-                if r.id == rom.id:
-                    st = client.upload_state(rom.id, s.path, emulator=s.emulator)
-                    client.set_state_labels(st.id, [*st.labels, STATE_LABEL.format(device),
-                                                    *slots.state_labels(target)])
+            reason = f"a copy for new slot {slots.label(target)}"
+            copies = [Step("upload", rom, s.path, reason,
+                           local=dataclasses.replace(s, slot=slots.compose(target, s.slot)))
+                      for r, s in inv.saves if r.id == rom.id]
+            copies += [Step("push-state", rom, s.path, reason, local=s,
+                            labels=tuple(slots.state_labels(target)))
+                       for r, s in inv.states if r.id == rom.id]
+            if run(copies, client, device_id=device, layout=layout, session_id=None)[1]:
+                raise SwitchFailed(f"copying to slot {slots.label(target)} failed; nothing switched")
         else:
             stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             for s in files:
@@ -260,25 +253,15 @@ def switch_slot(
 
         # 3. The mark: RomM now says this device is on `target`.
         track, untrack = slots.marks(server(), target)
-        for save_id in track:
-            client.track_save(save_id, device_id=device)
-        for save_id in untrack:
-            client.untrack_save(save_id, device_id=device)
+        marks = (plan_marks({rom.id: rom}, [(rom.id, i) for i in track], "track")
+                 + plan_marks({rom.id: rom}, [(rom.id, i) for i in untrack], "untrack"))
+        run(marks, client, device_id=device, layout=layout, session_id=None)
         say(f"{name} is on slot {slots.label(target)}")
 
         # 4. Pull what the slot has (restore: also saves this device synced before, under it).
         if not new:
             result.pulled = sync_roms(session, client, layout, adapters, [rom.id], restore=True, remote=remote)
         return result
-
-
-def _upload(client: RommClient, rom_id: int, save: LocalSave, slot: str | None, device_id: str) -> None:
-    data = save.content()
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / save.file_name
-        path.write_bytes(data)
-        client.upload_save(rom_id, path, slot=slot, emulator=save.emulator, device_id=device_id,
-                           content_hash=hashlib.md5(data).hexdigest())
 
 
 def _remove(path: Path) -> None:

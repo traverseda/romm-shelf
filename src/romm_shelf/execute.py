@@ -10,7 +10,7 @@ import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,7 +29,8 @@ from romm_shelf.sync import LocalInventory
 BACKUP_DIR = ".romm-shelf-backup"
 STATE_LABEL = "romm-shelf:device:{}"
 
-Action = Literal["upload", "download", "archive", "backup-only", "push-state", "pull-state", "flag"]
+Action = Literal["upload", "download", "archive", "backup-only", "push-state", "pull-state", "flag",
+                 "track", "untrack"]
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,8 @@ class Step:
     server_state: ServerState | None = None
     labels: tuple[str, ...] = ()
     """Extra labels for a state it uploads: the save slot in use (design.md § Save slots)."""
+    save_row: int | None = None
+    """The RomM save row a track/untrack step marks or unmarks (slots.marks, slots.remarks)."""
 
     def describe(self) -> str:
         return f"{self.action:11} {self.rom.id:>6}  {self.path.name}  ({self.reason})"
@@ -215,6 +218,21 @@ class GameRunning(Exception):
         super().__init__("skipped: the game is running; its saves sync when it exits")
 
 
+def plan_marks(roms: dict[int, Rom], rows: Iterable[tuple[int, int]], action: Action) -> list[Step]:
+    """Steps that move this device's slot marks on RomM.
+
+    A mark is a RomM write like any other, so it belongs in the plan and is shown by --plan
+    before it happens (#12f59c6). `rows` is (rom_id, save row) pairs from slots.marks or
+    slots.remarks."""
+    steps = []
+    for rom_id, save_row in rows:
+        reason = "this device's slot mark goes on this save" if action == "track" \
+            else "this device's slot mark moves off this save"
+        steps.append(Step(action, roms.get(rom_id) or _stub(rom_id), Path(f"romm:save/{save_row}"),
+                          reason, save_row=save_row))
+    return steps
+
+
 def run(
     steps: list[Step], client: RommClient, *, device_id: str, layout: RetroDeckLayout, session_id: int | None,
     on_step: Callable[[Step, str | None], None] | None = None, gate: Gate | None = None,
@@ -349,6 +367,10 @@ def _send(step: Step, data: bytes | None, client: RommClient, device_id: str, se
             # The device's baseline: what it now holds. Until this, RomM's record is unchanged.
             client.confirm_download(step.op.save_id, device_id=device_id,
                                     content_hash=hashlib.md5(data).hexdigest())
+        case "track" | "untrack":
+            # Nothing local: the whole step is RomM's mark of which slot this device is on.
+            (client.track_save if step.action == "track" else client.untrack_save)(step.save_row,
+                                                                                  device_id=device_id)
         case "push-state":
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / step.path.name  # RomM pairs states on their file name
