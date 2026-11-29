@@ -180,8 +180,14 @@ Recomp archive is intact at 14,708,383,744 bytes, `/home` has 125G free. The onl
        md5sum ~/.local/share/romm-shelf/overlays/linux/'Breath of the Wild (Recomp)'/upper/save/save_0/0/game_data.sav
                                                                 # 4001f1fae135478c4836432b38c5ae0c
 
-   A plan writes nothing, and `sync --rom 3001 --plan` already answers "nothing to do": the six slot
-   files byte-match RomM row 170, so returning wifi cannot overwrite them.
+   Both lines were run at 04:35 on the Deck, not from memory. The plan ends with
+   `/tmp/.mount_romm-sjaadad/bin/bwrap ... Savage_Wind-0.4.1-alpha.4-x86_64.AppImage` - the helper comes
+   from the AppImage itself - and `sync --rom 3001 --plan` prints `# nothing to do`. The md5 above is what
+   the file holds now, and it matches RomM row 170, so returning wifi cannot overwrite these saves.
+
+   One thing not to misread: a play plan also prints `push saves of The Legend of Zelda: Breath of the Wild`
+   at the end. That is the push the launch schedules after the game exits; it is not evidence that files
+   differ today. `sync --rom 3001 --plan` is the command that answers that question.
 4. If the in-game check for horse armour and the Ancient Saddle comes out wrong, say so before anything
    is restored. One verified rollback exists, not run:
 
