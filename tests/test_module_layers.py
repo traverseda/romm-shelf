@@ -1,9 +1,17 @@
 """The package keeps a layer structure: no module imports its dependent back (#6194c88).
 
-Measured 2026-11-29, after the sync pipeline moved into `SyncService` (2203fc4): 44 module-level
-edges inside `romm_shelf`, and zero that point back. Two pairs are held apart by function-level
-imports instead (`patches` <-> `emulators`, `execute` <-> `games`), which is why this checks module
-level only: a lazy import is an acknowledged seam, a top-level one is a cycle.
+Measured 2026-11-29 with this file's own `targets()` logic, over every module under `src/romm_shelf`:
+**127 module-level edges** inside `romm_shelf`, and zero that point back. (An earlier run of this check
+counted 44 by reading the imported *symbols* of `from romm_shelf.server import Shelf` instead of the module
+named by `node.module`; it passed while a real cycle sat in the tree.)
+
+Some pairs are held apart by imports inside a function or class body instead: **29 of those**, in 10 files
+(`patches` 10, `cli` 5, `native` 3, `steam` 3, `emulators` 2, `proton` 2, and one each in `bios`, `execute`,
+`packs`, `service`). The pairs they hold apart include `patches <-> emulators`, `execute -> games`,
+`steam -> emulators/patches/player`, `native -> proton` and `service -> emulators`. This check looks at
+module level only: a lazy import is an acknowledged seam, a top-level one is a cycle. The guard was proved
+by injecting `from romm_shelf import server` into `service.py`, watching the test name the cycle, and
+reverting it (commit d6f96a3).
 """
 
 import ast

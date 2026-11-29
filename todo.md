@@ -139,17 +139,32 @@ instead of deciding one of these yourself.
 
 ## Sync re-org: eight decisions before the code moves (added 2026-11-29)
 
-The board carries the plan as cards (`kanban_ticket` graph). One is done
-(#12f59c6, every RomM write is a step: commit `3a29fbc`). The rest need one
-of these answered first. Each line gives what changes if you answer it.
+The board carries the plan as cards (`kanban_ticket` graph). Three are closed: #12f59c6 (every RomM write
+is a step, `3a29fbc`), #40ba97e (launch logging, `4d26c80`) and #ae25171 (one entry point and one request
+value, `e5c33d7` + `2203fc4`). Twelve stayed open at 06:2x, and most need one of these answered first. Each
+line gives what changes if you answer it.
 
-- [ ] **Who owns sync execution.** Options: (a) the CLI and the UI both ask the background service to sync, so one process ever runs a plan; (b) keep several writers and add a cross-process file lock around `SYNC_LOCK`. (a) makes `play` and `sync` thin clients and fixes the race where two `romm-shelf` calls sync at once; (b) keeps them working without the service but leaves two planners. Card #2b42966, which also blocks #be4ae70 (the slow sync badges).
+- [ ] **Who owns sync execution.** Option (b) is now built: `service.device_sync()` holds an `flock` on
+  `$XDG_RUNTIME_DIR/romm-shelf/sync.lock` across planning and execution in every process - apply waits 300 s,
+  a plan waits 5 s and then raises `SyncBusy` naming the holder (`2aa78ac`), and the UI's badges answer with
+  their last numbers plus a `busy` reason instead of blanking (`75b8507`). So two writers can no longer race;
+  they queue. What stays open is option (a): have `play`, the CLI and the UI hand their request to the running
+  service and watch it, so exactly one process plans at all - that also answers where the in-memory watermark
+  below belongs. Cards #2b42966 (execution) and #be4ae70 (badges, blocked by it).
 - [ ] **The `synced_until` watermark.** It is in memory only today, so a restart forgets that a device is current. Options: keep it and put it on disk, or drop it and read the baseline from RomM's per-device save records. Card #2b42966.
 - [ ] **Save states have no baseline** (#970a2b1): today file clocks decide whether a state syncs, so a pulled state looks newer than what the server holds. Options: (a) stop syncing states until RomM stores hashes for them; (b) keep our own content-hash label on each state row. Card #970a2b1.
-- [ ] **ES-DE hook endpoints** (`/api/hook/game-start`, `/api/hook/game-end`). Drop them now, or keep them until the test Deck leaves RetroDECK? They cannot move onto the D-Bus game service: RetroDECK's flatpak cannot reach the session bus without a `--talk-name` override, and ES-DE gives no pid to watch. Cards #441da1a, #ae25171 item 9 of the game-service block.
+- [ ] **ES-DE hook endpoints** (`/api/hook/game-start`, `/api/hook/game-end`). Drop them now, or keep them until the test Deck leaves RetroDECK? They cannot move onto the D-Bus game service: RetroDECK's flatpak cannot reach the session bus without a `--talk-name` override, and ES-DE gives no pid to watch. The same call covers `src/romm_shelf/hooks.py` (84 lines, no importer in `src/romm_shelf`, still tested green) and the `romm-shelf hook` CLI verb - see #8078aa8, which this decision unblocks. Cards #441da1a, #8078aa8.
 - [ ] **Where the native and proton adapters live.** Eight adapters are separate distributions; `native` and `proton` sit in core, so callers use `hasattr` to tell them apart (for example `restore_path`). Options: move all nine into core behind entry points, or publish `romm-shelf-native` and `romm-shelf-proton`. Card #60fed1c.
-- [ ] **Breaking the `emulators ↔ patches` cycle.** Shared constants (`runtime_dir`, `shader_link`, `config_home`) live in `emulators.py`/`patches.py`, which import each other; 27 function-level imports exist to hide cycles. Approve moving those constants into a third module (proposal: `configsurface.py`). Card #6194c88.
-- [ ] **How wide a single game's sync looks.** Several CLI callers pass no `remote`, so one game's sync fetches the whole library from RomM and re-scans every installed file first. Options: allow that fetch (simple, slow), or give the library layer a by-id path plus a scoped local scan. Cards #ae25171, #be4ae70.
+- [x] **Breaking the `emulators ↔ patches` cycle.** No decision needed: measured 2026-11-29 with
+  `tests/test_module_layers.py`'s own walker, `src/romm_shelf` has 127 module-level import edges and zero
+  cycles of any length, and a test fails if one returns - proved by injecting `from romm_shelf import server`
+  into `service.py`, watching it name the cycle, then reverting (`d6f96a3`). What remains is the shape of the
+  frontends, not a knot: 29 imports sit inside function or class bodies as deliberate seams (`patches` 10,
+  `cli` 5, `native` 3, `steam` 3, `emulators` 2, `proton` 2, one each in `bios`, `execute`, `packs`, `service`;
+  the pairs held apart include `patches ↔ emulators`, `execute → games`, `native → proton`,
+  `steam → emulators/patches/player`, `service → emulators`), and the two wide frontends stay wide - `cli.py`
+  imports 13 modules, `server.py` 12. Card #6194c88 stays open for that split.
+- [ ] **How wide a single game's sync looks.** Several CLI callers pass no `remote`, so one game's sync fetches the whole library from RomM and re-scans every installed file first. Options: allow that fetch (simple, slow), or give the library layer a by-id path plus a scoped local scan. Cards #be4ae70 and #4671773; the request-shape work that used to be #ae25171 is closed.
 
   Measured against azrael's RomM on 2026-11-29, so the choice is priced. The library holds 2,837 ROMs.
   - Whole library (`GET /api/roms?limit=500`): 4,397,004 bytes for the first 500 items, six pages, about 25 MB total; 0.72 s for the first page cold and 0.24-0.49 s warm. Turning off `with_char_index`, `with_filter_values` and `with_rom_id_index` saves only 56 KB of 4.4 MB (1%): the weight is each item's metadata (`igdb_metadata`, `hltb_metadata`, `gamelist_metadata`, `alternative_names`, `files`).
