@@ -163,6 +163,41 @@ of these answered first. Each line gives what changes if you answer it.
 
 ## Deck, before the 2026-11-29 trip (no wifi on the road)
 
+### Morning checklist (state measured 2026-11-29 04:20, Deck untouched since)
+
+Battery `fully-charged` at 96 %, user unit `romm-shelf` active, launch index holds 26 entries, the BotW
+Recomp archive is intact at 14,708,383,744 bytes, `/home` has 125G free. The only romm-shelf inhibitor is
+`shutdown:sleep ... delay`, so closing the lid suspends after at most the 5 s delay: fine in a bag.
+
+1. BotW needs no work. In Game Mode launch **Breath of the Wild - native** (ROM 3001). It was verified
+   offline on the installed 0.3.5 build, reaching the game in about 6 s from a cold start.
+2. Do not use the UI's Play for a packaged game on this build: it runs the uv wheel, which has no
+   `squashfuse_ll`, so the launch fails with that name (measured 02:08). Same game, same command, works
+   from the Steam shortcut because the AppImage carries the helper. See #d2fc1eb below for the fix.
+3. Prove the state in about 30 s without starting anything, over ssh or a terminal:
+
+       ~/Applications/romm-shelf.AppImage play 3001 --plan      # prints the bwrap overlay plan
+       md5sum ~/.local/share/romm-shelf/overlays/linux/'Breath of the Wild (Recomp)'/upper/save/save_0/0/game_data.sav
+                                                                # 4001f1fae135478c4836432b38c5ae0c
+
+   A plan writes nothing, and `sync --rom 3001 --plan` already answers "nothing to do": the six slot
+   files byte-match RomM row 170, so returning wifi cannot overwrite them.
+4. If the in-game check for horse armour and the Ancient Saddle comes out wrong, say so before anything
+   is restored. One verified rollback exists, not run:
+
+       tar xzf ~/botw-recomp-save-before-copy-20261128-2352.tar.gz -C \
+         ~/.local/share/romm-shelf/overlays/linux/'Breath of the Wild (Recomp)'/upper/save
+
+   `tar tzf` shows 55 entries rooted at the save directory. Card #d40ee42 stays open until you look.
+5. Install no pack and deploy nothing before wifi. 13 of the 25 shortcuts have no emulator pack, and
+   downloading one on battery over a phone hotspot is your call, not mine. Tonight's pushed commits
+   (`4d26c80` `3a29fbc` `e5c33d7` `2203fc4` `cef21ae` `e1ed173` `b8b7f43` `9356885` `86c7ab2` `7627c09`
+   `970e11e` `d6f96a3` `4c1e853` `7444eab` `d1ae345`) change no code the Deck runs; BotW play is verified
+   without them. A release tag would put them and the `tools` pack on the Deck with `romm-shelf update`.
+6. Saves stay local all trip. RomM was unreachable in every check, so nothing depends on it: expect no
+   sync traffic until wifi returns, then one sync uploads what changed while away.
+
+
 - [x] **BotW offline play works.** Checked 2026-11-29 on the Deck with RomM made unreachable
   (`HTTPS_PROXY=http://127.0.0.1:9`, `NO_PROXY=127.0.0.1,localhost`; no firewall change). `play 3001`
   found the game in `$XDG_CACHE_HOME/romm-shelf/launch-index.json`, logged "RomM is unreachable:
