@@ -192,6 +192,17 @@ of these answered first. Each line gives what changes if you answer it.
   at 2026-11-13 23:04, four hours later. So the next release publishes it and the message becomes true; nothing
   to write. What stays your call is whether to cut that release now (it also carries tonight's launch and sync
   work), and the separate trust question about signing `latest.json`. Card #d2fc1eb.
+
+  Built it here to remove any doubt: `nix build .#pack-tools` finishes in about 4 minutes (23 derivations) and writes a
+  16,870,396-byte image with six layers. Labels say `org.romm-shelf.pack=tools`, `version=0.12.0+0.6.5`, `min-core=0.3.5`.
+  It carries five static binaries, mode 0555: `bwrap` 271,624, `squashfuse_ll` 1,076,232, `unsquashfs` 1,609,376,
+  `mksquashfs` 1,823,704, `fusermount3` 138,224. Run with an empty environment they report squashfuse 0.6.5, bubblewrap
+  0.12.0 and unsquashfs 4.7.5, so they carry no host libraries. The lookup path already reads them:
+  `packs.tools_dir()` prefers `ROMM_SHELF_TOOLS`, then a checkout's `result-tools`, then the installed pack's `bin`
+  (`src/romm_shelf/packs.py:685-697`), and `proton._tool_dir()` consults that before PATH (`src/romm_shelf/proton.py:85-91`).
+  Demonstrated on the Deck with the installed 0.3.5 wheel: `play 3001 --plan` fails as "squashfuse_ll isn't on PATH", and
+  the same command with `ROMM_SHELF_TOOLS` pointed at one extracted binary prints the whole bwrap overlay plan instead.
+  So publishing is the fix; nothing needs writing. The temporary copy in `/tmp` was removed afterwards.
 - [x] **Stale download part files are empty.** Checked 2026-11-29: `roms/linux/.Tears of the Kingdom (Recomp).zip.romm-shelf-part` and `.The Wind Waker HD (Recomp).squashfs.romm-shelf-part` are both 0 bytes, left by interrupted installs. They cost no space; nothing to clean before the trip.
 - [ ] **Deploy tonight's commits to the Deck, or stay on 0.3.5 while traveling.** Commits `4d26c80`
   (launch logging, D-Bus game service), `3a29fbc`, `e5c33d7` and `2203fc4` are pushed to `nix-flake`
