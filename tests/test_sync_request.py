@@ -61,6 +61,29 @@ def test_an_empty_scope_covers_the_whole_device(layout, remote):
     assert [p.rom_ids for p in client.payloads] == [[500, 1006, 1390]]
 
 
+def test_a_plan_does_not_touch_the_launch_index(monkeypatch, layout, remote):
+    """The badges plan constantly; a poll must not write the cache (#4671773 keeps that true)."""
+    from romm_shelf import service
+
+    def no_write(matched):
+        raise AssertionError("a plan may not remember matches")
+
+    monkeypatch.setattr(service, "remember", no_write)
+    client = Client()
+    _sync(client, layout, remote, SyncRequest(None, "a test", mode="plan"))  # must not raise
+    assert [p.rom_ids for p in client.payloads] == [[500, 1006, 1390]]
+
+
+def test_running_a_sync_remembers_the_matches(monkeypatch, layout, remote):
+    """The apply path still writes it: that is what makes the next offline launch work."""
+    from romm_shelf import service
+
+    seen = []
+    monkeypatch.setattr(service, "remember", lambda matched: seen.append(len(matched)))
+    _sync(Client(), layout, remote, SyncRequest(None, "a test"))
+    assert seen == [3]  # Wizardry, From Below, Mega Man Legends
+
+
 def test_states_are_asked_for_in_one_request_not_one_per_game(layout, remote):
     """Two local states, one call (#be4ae70)."""
     client = Client()
