@@ -292,6 +292,16 @@ same plan.
 | Shutdown / suspend | Everything changed since the last sync | The background service holds a logind *delay* lock. It never keeps the Deck awake: logind waits for it at most `InhibitDelayMaxSec` (5 s), so this sync is kept small. |
 | Manual | Everything, or a selection | CLI or UI |
 
+**One sync runs at a time on the device.** Every trigger above takes the same lock: an `flock` on
+`$XDG_RUNTIME_DIR/romm-shelf/sync.lock`, held across planning and execution. An apply waits up to 300 s
+for it; a plan waits 5 s and then names whoever holds it - "another sync holds the device lock
+(pid 4321, 'installing rom 3001', since 2026-11-29T05:30:00+00:00); waited 5 s" - because a badge
+refresh must not sit behind an install. The lock is reentrant inside one process, so a slot switch holds
+it across the syncs it starts, and the file stays in place when it is released: deleting it would let two
+processes lock two inodes and both sync. Before this, `SYNC_LOCK` was only an `RLock`, so its comment
+("one process, one sync at a time") held for one process alone - and on the Deck two run side by side,
+the AppImage a Steam shortcut execs and the uv wheel the user unit runs (#2b42966).
+
 **A running game's saves belong to it.** Every sync except that game's own pull
 and push skips a ROM the game service is watching: the background sync, the
 sync before sleep, a manual sync from the CLI or the UI, installing, and

@@ -1,8 +1,13 @@
 """One sync entry point shared by the CLI, the ES-DE hooks and the UI (design.md § Parity)."""
 
 import dataclasses
+import fcntl
+import json
+import os
 import shutil
+import time
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,9 +26,84 @@ from romm_shelf.romm import Rom, RommClient, ServerState
 from romm_shelf.sync import LocalInventory, inventory, negotiate_payload
 
 # Two syncs touching the same files at once (a hook firing during a manual
-# sync, say) would race. One process, one sync at a time. Reentrant: a slot
-# switch holds it across the syncs it runs.
+# sync, say) would race. SYNC_LOCK covers one process; device_sync adds the file
+# lock that covers the whole device. Both are reentrant: a slot switch holds them
+# across the syncs it runs.
 SYNC_LOCK = RLock()
+PLAN_WAIT_SEC = 5.0
+"""A plan asks for the lock briefly, so badges never sit behind another process's download."""
+SYNC_WAIT_SEC = 300.0
+"""An apply queues rather than racing: a long install should not stall a save pull."""
+
+
+class SyncBusy(RuntimeError):
+    """Another process on this device holds the sync lock (#2b42966)."""
+
+
+def sync_lock_path() -> Path:
+    from romm_shelf.emulators import runtime_dir  # one runtime folder for both (see patches.py:70)
+
+    path = runtime_dir() / "sync.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+_holder: dict[str, object] = {"fd": None, "depth": 0}
+
+
+def _holder_note(path: Path) -> str:
+    """What the holder wrote about itself; best effort."""
+    try:
+        info = json.loads(path.read_text() or "{}")
+    except (OSError, ValueError):
+        return "it did not say what it is doing"
+    return f"pid {info.get('pid')}, {info.get('what', '?')!r}, since {info.get('since', '?')}"
+
+
+@contextmanager
+def device_sync(what: str, wait: float = SYNC_WAIT_SEC):
+    """One sync at a time on this device, across every process (#2b42966).
+
+    SYNC_LOCK alone only ever covered the calling process, which is the whole reason sync could
+    corrupt itself on the Deck: two installs run there - the AppImage a Steam shortcut execs and the
+    uv wheel the user unit runs - and each took save actions whenever it liked. An flock on
+    `$XDG_RUNTIME_DIR/romm-shelf/sync.lock` makes the device the unit of exclusion, not the process.
+
+    The file is left in place when the lock is released: deleting it would let a waiting process
+    lock a new inode while another still held the old one, and both would sync. A nested call joins
+    the holder instead of waiting again, because `switch_slot` holds this across the syncs it starts.
+    """
+    with SYNC_LOCK:
+        if _holder["depth"]:
+            _holder["depth"] += 1
+            try:
+                yield
+            finally:
+                _holder["depth"] -= 1
+            return
+        path = sync_lock_path()
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise SyncBusy(f"another sync holds the device lock ({_holder_note(path)}); "
+                                   f"waited {wait:g} s") from None
+                time.sleep(0.05)
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({"pid": os.getpid(), "what": what,
+                                 "since": datetime.now(UTC).isoformat(timespec="seconds")}).encode() + b"\n")
+        _holder["fd"], _holder["depth"] = fd, 1
+        try:
+            yield
+        finally:
+            _holder["fd"], _holder["depth"] = None, 0
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 NEGOTIATE_BATCH = 500
 STATES_BATCH = 500  # RomM's maxItems for rom_ids on GET /api/states
 
@@ -109,9 +189,9 @@ class SyncService:
     """The one pipeline that turns what is installed here plus RomM into a plan, and runs it.
 
     Matching, save-slot resolution, batching, planning and execution live in this object, so a
-    caller chooses nothing beyond its SyncRequest (#ae25171). SYNC_LOCK covers every stage: a plan
-    reads files that execution writes, so one sync per process at a time. Which process may sync
-    at all is still open, with the session bus as today's owner (#2b42966).
+    caller chooses nothing beyond its SyncRequest (#ae25171). `device_sync` covers every stage: a
+    plan reads files that execution writes, and the lock is held across processes as well as threads
+    (#2b42966). Which process may start one is still open, with the session bus as today's owner.
     """
 
     def __init__(self, session: Session, client: RommClient, layout: RetroDeckLayout,
@@ -130,7 +210,8 @@ class SyncService:
         if gate is not None and (ids is None or len(ids) != 1):
             raise ValueError("a gated sync is one game's")
         plan_only = request.mode == "plan"
-        with SYNC_LOCK:
+        # A plan waits briefly for the device lock; an apply queues (#2b42966).
+        with device_sync(request.reason, wait=PLAN_WAIT_SEC if plan_only else SYNC_WAIT_SEC):
             remote = list(remote if remote is not None else self.client.roms())
             m = match(scan_local(self.layout.roms), remote)
             if not plan_only:  # a plan changes nothing, not even the cache
@@ -274,7 +355,7 @@ def switch_slot(
     device = session.device_id
     if not plan_only and rom.id in games.running_rom_ids():
         raise SwitchFailed(f"{name} is running; close it first")
-    with SYNC_LOCK:
+    with device_sync(f"slot switch to {slots.label(target)}"):
         remote = list(remote if remote is not None else [rom])
         matched = [(l, r) for l, r in match(scan_local(layout.roms), remote).matched if r.id == rom.id]
         inv = inventory(matched, adapters, layout, remote=[rom],
