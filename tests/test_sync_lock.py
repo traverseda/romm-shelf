@@ -97,3 +97,49 @@ def test_releasing_leaves_the_lock_file_in_place(lock_path):
     with service.device_sync("manual"):
         pass
     assert lock_path.exists()
+
+
+def _shelf_with_a_held_lock(settings, monkeypatch, cached=None):
+    """A server whose badge plan cannot start, because another process holds the device lock."""
+    import json
+    from types import SimpleNamespace
+
+    from romm_shelf import server as server_module
+    from romm_shelf.server import Shelf
+
+    settings.credentials_path.write_text(json.dumps(
+        {"url": "http://127.0.0.1:9", "token": "t", "device_id": "d"}))
+    shelf = Shelf(settings)
+    if cached is not None:
+        shelf._sync_status = cached
+
+    def held(*args, **kwargs):
+        raise service.SyncBusy("another sync holds the device lock "
+                               "(pid 1234, 'installing rom 3001', since 2026-11-29T07:40:00+00:00); waited 5 s")
+
+    monkeypatch.setattr(server_module, "request_sync", held)
+    monkeypatch.setattr(shelf, "library", lambda *a, **k: SimpleNamespace(roms={}))
+    return shelf
+
+
+def test_a_busy_badge_answer_keeps_the_numbers_it_had(settings, monkeypatch):
+    """While another process syncs, the badges keep their counts instead of going blank (#be4ae70).
+
+    The plan now waits 5 s for the device lock and then says so. Returning an error for that would
+    clear every badge on the page during an install, which is worse than the race it replaced.
+    """
+    cached = {"checked": 100.0, "error": None, "roms": {"3001": ["save_0/game_data.sav"]},
+              "unmatched": [], "slot_unknown": {}}
+    shelf = _shelf_with_a_held_lock(settings, monkeypatch, cached)
+    got = shelf.sync_status(refresh=True)
+    assert got["roms"] == cached["roms"], got
+    assert got["error"] is None
+    assert "installing rom 3001" in got["busy"]
+
+
+def test_a_busy_badge_answer_with_nothing_cached_names_the_reason(settings, monkeypatch):
+    """No numbers yet is not an error: the answer carries who holds the lock."""
+    shelf = _shelf_with_a_held_lock(settings, monkeypatch)
+    got = shelf.sync_status(refresh=True)
+    assert got["roms"] == {} and got["error"] is None
+    assert "waited 5 s" in got["busy"]

@@ -36,7 +36,8 @@ from romm_shelf.games import GameService
 from romm_shelf.library import LocalRom, lookup, match, remember, scan_local
 from romm_shelf.romm import Rom
 from romm_shelf.sync import inventory
-from romm_shelf.service import SyncRequest, SyncResult, request_sync, resolve_slots, rom_for_path, switch_slot
+from romm_shelf.service import (SyncBusy, SyncRequest, SyncResult, request_sync, resolve_slots,
+                                rom_for_path, switch_slot)
 
 WEB = Path(__file__).parent / "web"
 
@@ -148,6 +149,14 @@ class Shelf:
                                          "unmatched": [str(s.path) for s in result.unmatched],
                                          "slot_unknown": {i: [slots.label(n) for n in names]
                                                           for i, names in result.unresolved.items()}}
+                except SyncBusy as e:  # another process holds the device lock (#2b42966)
+                    # A plan that cannot start is not a reason to blank the badges: answer with what
+                    # this process already learned, and say why it may be behind.
+                    logger.info("sync status: {}", e)
+                    if self._sync_status is not None:
+                        return {**self._sync_status, "busy": str(e)}
+                    return {"checked": started, "error": None, "busy": str(e),
+                            "roms": {}, "unmatched": [], "slot_unknown": {}}
                 except Exception as e:  # offline, RomM down: say so; the next ask tries again
                     logger.warning("sync status: {}", e)
                     return {"checked": started, "error": str(e) or type(e).__name__, "roms": {}, "unmatched": []}
