@@ -149,3 +149,36 @@ of these answered first. Each line gives what changes if you answer it.
 - [ ] **Breaking the `emulators ↔ patches` cycle.** Shared constants (`runtime_dir`, `shader_link`, `config_home`) live in `emulators.py`/`patches.py`, which import each other; 27 function-level imports exist to hide cycles. Approve moving those constants into a third module (proposal: `configsurface.py`). Card #6194c88.
 - [ ] **How wide a single game's sync looks.** Several CLI callers pass no `remote`, so one game's sync fetches all 1,230 ROMs from RomM and re-scans every installed file first. Options: allow that fetch (simple, slow), or give the library layer a by-id path plus a scoped local scan. Cards #ae25171, #be4ae70.
 - [ ] **A rebuildable on-disk cache for the UI.** The web UI is online-first: library, covers and every view wait on RomM, and offline works only in `play` and the launch index. Approve a rebuildable cache under `$XDG_CACHE_HOME` (library rows, cover images), and the wording that lets it exist under the governing rule ("no state of its own" - it must be droppable at any time). Card #4671773.
+
+## Deck, before the 2026-11-29 trip (no wifi on the road)
+
+- [x] **BotW offline play works.** Checked 2026-11-29 on the Deck with RomM made unreachable
+  (`HTTPS_PROXY=http://127.0.0.1:9`, `NO_PROXY=127.0.0.1,localhost`; no firewall change). `play 3001`
+  found the game in `$XDG_CACHE_HOME/romm-shelf/launch-index.json`, logged "RomM is unreachable:
+  running Breath of the Wild (Recomp).squashfs from the local copy; saves stay local", skipped the
+  save pull, and reached the game (32 s CPU, 945 MB RSS). The six save files were untouched, and
+  stopping left no mounts or processes. BotW's Steam shortcut exists (`rom_id 3001`, appid
+  3375966583), so Game Mode supplies Steam Input. Saves uploaded on the next sync after wifi: RomM
+  row 170 holds the six current Recomp saves, md5-identical to Eden's newest slots.
+- [ ] **Two installs on the Deck, and only one has the mount tools.** Measured 2026-11-29: Steam's
+  24 romm-shelf shortcuts exec `~/Applications/romm-shelf.AppImage` (0.3.5, 2026-11-13), which
+  carries its own `squashfuse_ll` and `bwrap`; the systemd user unit and PATH run the uv wheel at
+  `~/.local/share/uv/tools/romm-shelf/bin/romm-shelf`, where those two helpers are absent and SteamOS
+  ships neither. So a packaged game launched from a terminal or from the UI's Play cannot mount its
+  archive today, while the same game from Steam works. Decide which install is the supported one on
+  the Deck: keep the AppImage for games and the wheel for the service, or move everything to one and
+  give it the tools.
+- [ ] **Ship a `tools` pack, or stop promising one.** The missing-helper message says
+  "`romm-shelf packs install tools` provides it", but `packs list --remote` publishes
+  `azahar cemu dolphin eden pcsx2 ppsspp proton retroarch rpcs3 steam-runtime` and no `tools` pack,
+  so that command cannot succeed on the Deck. Options: publish the `tools` pack the AppImage used to
+  carry (static `squashfuse`, `squashfuse_ll`, `bwrap`, `unsquashfs`, `fusermount3`), or change the
+  message to name what is really available. Card #d2fc1eb.
+- [ ] **Deploy tonight's commits to the Deck, or stay on 0.3.5 while traveling.** Commits `4d26c80`
+  (launch logging, D-Bus game service), `3a29fbc`, `e5c33d7` and `2203fc4` are pushed to `nix-flake`
+  but not released, so the Deck does not run them. Nothing here is needed for BotW offline play,
+  which is verified on 0.3.5. If you want the logging before the trip, the plan is: build the wheel
+  (`uv build --wheel`), copy it to the Deck, `uv tool install --force <wheel>`, restart
+  `systemctl --user restart romm-shelf`, and check `romm-shelf play 3001 --plan`. Roll back by
+  reinstalling the 0.3.5 wheel. Say the word and I will do it; I did not touch either install
+  unasked.
