@@ -171,6 +171,7 @@ of these answered first. Each line gives what changes if you answer it.
   the Deck: keep the AppImage for games and the wheel for the service, or move everything to one and
   give it the tools.
 - [x] **On the road, launch BotW from Game Mode, not the UI's Play.** Checked 2026-11-29: the UI's Play runs `romm-shelf play` from the uv wheel, whose `proton.tool("squashfuse_ll")` raises "squashfuse_ll isn't on PATH", so a packaged game returns 409 there; Steam's shortcut runs the AppImage and reaches the game offline in about 6 s. Game Mode also gives Steam Input, which a direct launch does not (#2551825).
+- [x] **On the Deck, 13 of 25 romm-shelf shortcuts cannot launch today; use BotW's native entry.** Measured 2026-11-29: packs installed are dolphin `2609a`, pcsx2 `2.8.2`, retroarch `1.22.2`, so the 3 squashfs and 9 dolphin shortcuts work offline (`play 9 --plan` reaches a bwrap plan with RomM unreachable). The eden, mesen, mupen64plus-next, swanstation and portmaster shortcuts have no pack: `play 1524 --plan` answers "no bundled emulators ... Install it with `romm-shelf packs install eden`", and there is no fallback to RetroDECK's flatpak Eden. For the trip play **Breath of the Wild - native** (ROM 3001). Installing the missing packs needs wifi, so nothing was downloaded.
 - [ ] **Ship a `tools` pack, or stop promising one.** The missing-helper message says
   "`romm-shelf packs install tools` provides it", but `packs list --remote` publishes
   `azahar cemu dolphin eden pcsx2 ppsspp proton retroarch rpcs3 steam-runtime` and no `tools` pack,
