@@ -23,7 +23,7 @@ from romm_shelf.library import LocalRom, match, name_matches, recall, remember, 
 from romm_shelf.romm import Rom
 from romm_shelf import bios, games, media, mods, native, packs, patches, player, proton, slots, steam, steamapps
 from romm_shelf import update as updater
-from romm_shelf.service import rom_for_path, sync_roms
+from romm_shelf.service import SyncRequest, request_sync, rom_for_path
 from romm_shelf.sync import inventory, negotiate_payload
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -550,7 +550,8 @@ def get(
         target = mods.run_install(p, client, progress)
     # Planned again now the game is on disk: a folder game's files get media of their own.
     media.fetch(media.plan([(LocalRom(rom.platform_fs_slug, target), rom)], media.media_root(settings)), client)
-    result = sync_roms(session, client, layout, load_adapters(), [rom_id], restore=True, remote=remote)
+    result = request_sync(session, client, layout, load_adapters(),
+                          SyncRequest([rom_id], f"installing rom {rom_id}", restore=True), remote=remote)
     for step in result.steps:
         typer.echo(step.describe())
     if in_steam:  # its own Steam app, so playing it is one step (design.md § Steam entries)
@@ -584,7 +585,8 @@ def rm(
         return
     if rom_id in games.running_rom_ids():
         raise typer.Exit(f"error: {rom.name or rom.fs_name_no_ext} is running; close it first")
-    result = sync_roms(session, client, layout, load_adapters(), [rom_id], remote=remote)
+    result = request_sync(session, client, layout, load_adapters(), SyncRequest([rom_id], f"removing rom {rom_id}"),
+                          remote=remote)
     if result.failed:
         typer.echo("# save sync failed; not removing the game")
         raise typer.Exit(1)
@@ -1509,7 +1511,7 @@ def hook(
     if rom is None:
         typer.echo("# not a RomM ROM; nothing to sync")
         return
-    result = sync_roms(session, client, layout, load_adapters(), [rom.id])
+    result = request_sync(session, client, layout, load_adapters(), SyncRequest([rom.id], f"ES-DE hook {event}"))
     for step in result.steps:
         typer.echo(step.describe())
     typer.echo(f"# {event}: done {result.done}, failed {result.failed}")
@@ -1541,9 +1543,10 @@ def sync(
         typer.echo(json.dumps(payload.model_dump(mode="json", exclude_none=True), indent=2))
         return
 
-    # A plan executes nothing; sync_roms closes the server's session with zero operations.
-    result = sync_roms(session, client, layout, adapters, None if all_roms else rom,
-                       plan_only=plan, restore=restore, states=states)
+    # A plan executes nothing; the request's session is closed with zero operations.
+    result = request_sync(session, client, layout, adapters,
+                          SyncRequest(None if all_roms else rom, "romm-shelf sync", restore=restore,
+                                      mode="plan" if plan else "apply", states=states))
     for step in result.steps:
         typer.echo(step.describe())
     for save in result.unmatched:

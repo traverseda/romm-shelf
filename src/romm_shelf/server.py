@@ -36,7 +36,7 @@ from romm_shelf.games import GameService
 from romm_shelf.library import LocalRom, lookup, match, remember, scan_local
 from romm_shelf.romm import Rom
 from romm_shelf.sync import inventory
-from romm_shelf.service import SyncResult, resolve_slots, rom_for_path, switch_slot, sync_roms
+from romm_shelf.service import SyncRequest, SyncResult, request_sync, resolve_slots, rom_for_path, switch_slot
 
 WEB = Path(__file__).parent / "web"
 
@@ -141,8 +141,9 @@ class Shelf:
             if refresh or self._sync_status is None:
                 started = time.time()
                 try:
-                    result = sync_roms(self.session, self.client, self.layout, self.adapters, None,
-                                       plan_only=True, remote=list(self.library().roms.values()))
+                    result = request_sync(self.session, self.client, self.layout, self.adapters,
+                                          SyncRequest(None, "the UI's sync badges", mode="plan"),
+                                          remote=list(self.library().roms.values()))
                     self._sync_status = {"checked": started, "error": None, "roms": out_of_sync(result),
                                          "unmatched": [str(s.path) for s in result.unmatched],
                                          "slot_unknown": {i: [slots.label(n) for n in names]
@@ -240,10 +241,11 @@ class Shelf:
         job = job or self.sync_job(rom_ids, why)
         job["current"] = "checking RomM"
         try:
-            result = sync_roms(self.session, self.client, self.layout, self.adapters, rom_ids,
-                               remote=remote if remote is not None else list(self.library().roms.values()),
-                               restore=restore, gate=gate,
-                               progress=lambda r, step, error: _step_progress(job, r, step, error))
+            result = request_sync(self.session, self.client, self.layout, self.adapters,
+                                  SyncRequest(rom_ids, why, restore=restore),
+                                  remote=remote if remote is not None else list(self.library().roms.values()),
+                                  gate=gate,
+                                  progress=lambda r, step, error: _step_progress(job, r, step, error))
         except Exception as e:
             self.end_job(job, str(e))
             raise
@@ -277,9 +279,10 @@ class Shelf:
             media.fetch(art, self.client, lambda f, error: job["log"].append({"step": f.describe(), "error": error}))
             # Pull any saves and states RomM has for it, so the first launch picks up where you left off.
             job["current"] = "restoring saves"
-            sync_roms(self.session, self.client, self.layout, self.adapters, [rom_id], restore=True,
-                      remote=list(self.library().roms.values()),
-                      progress=lambda r, step, error: job["log"].append({"step": step.describe(), "error": error}))
+            request_sync(self.session, self.client, self.layout, self.adapters,
+                         SyncRequest([rom_id], f"installing rom {rom_id}", restore=True),
+                         remote=list(self.library().roms.values()),
+                         progress=lambda r, step, error: job["log"].append({"step": step.describe(), "error": error}))
             if steam.wanted(f"{rom.platform_fs_slug}/{target.name}"):
                 self.add_to_steam(rom, job, LocalRom(rom.platform_fs_slug, target))
             self.end_job(job)

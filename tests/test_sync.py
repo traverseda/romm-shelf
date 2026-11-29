@@ -66,7 +66,8 @@ def test_full_sync_batches_rom_ids(layout, remote, monkeypatch):
     monkeypatch.setattr(service, "NEGOTIATE_BATCH", 1)
     client = Client()
     session = Session(url="http://romm", token="t", device_id="dev")
-    service.sync_roms(session, client, layout, load_adapters(), None, plan_only=True, states=False, remote=remote)
+    service.request_sync(session, client, layout, load_adapters(),
+                       service.SyncRequest(None, "test", mode="plan", states=False), remote=remote)
     batches = [p.rom_ids for p in client.payloads]
     assert all(len(b) == 1 for b in batches) and len(batches) > 1
     for p in client.payloads:

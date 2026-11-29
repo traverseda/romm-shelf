@@ -2,11 +2,12 @@
 
 import dataclasses
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 
 from loguru import logger
 
@@ -65,6 +66,41 @@ def rom_for_path(path: str | Path, layout: RetroDeckLayout, matched: list[tuple[
         if local.system == system and local.name == entry:
             return remote
     return None
+
+
+@dataclass(frozen=True)
+class SyncRequest:
+    """What one sync covers and why it was asked for (#ae25171).
+
+    Callers build this instead of choosing keyword combinations, so the six flags a sync used to
+    take are named once here. `scope` is None for every ROM on this device; `reason` goes into the
+    log line, so a sync in the record says who asked for it.
+    """
+    scope: Sequence[int] | None = None
+    reason: str = "asked for"
+    restore: bool = False
+    """Also pull saves this device synced before, under other slots (design.md § Save slots)."""
+    mode: Literal["plan", "apply"] = "apply"
+    states: bool = True
+    """Still a switch per request: save states have no baseline yet (#970a2b1, todo.md)."""
+
+
+def request_sync(
+    session: Session, client: RommClient, layout: RetroDeckLayout, adapters: list[Adapter],
+    request: SyncRequest, *, remote: list[Rom] | None = None,
+    progress: Callable[[SyncResult, Step, str | None], None] | None = None,
+    gate: Gate | None = None,
+) -> SyncResult:
+    """Ask for a sync. This is the one entry point; sync_roms below is the engine it calls.
+
+    `remote` is the RomM ROMs already in hand, when the caller has them (an installed game's Play
+    and the UI's library both do). Without it the engine reads the whole library."""
+    scope = "every ROM on this device" if request.scope is None else \
+        "ROM " + ", ".join(str(i) for i in request.scope)
+    logger.info("sync: {} ({})", request.reason, scope)
+    return sync_roms(session, client, layout, adapters, list(request.scope) if request.scope is not None else None,
+                     plan_only=request.mode == "plan", restore=request.restore, states=request.states,
+                     remote=remote, progress=progress, gate=gate)
 
 
 def sync_roms(
@@ -215,7 +251,10 @@ def switch_slot(
             return result
         if plan.current == target:
             say(f"{name} is already on slot {slots.label(target)}: pulling it")
-            result.pulled = sync_roms(session, client, layout, adapters, [rom.id], restore=True, remote=remote)
+            result.pulled = request_sync(session, client, layout, adapters,
+                                         SyncRequest([rom.id], f"slot switch to {slots.label(target)}, already there",
+                                                     restore=True),
+                                         remote=remote)
             return result
 
         # 1. Nothing here may be lost: the saves go up to the slot they belong to first.
@@ -227,7 +266,9 @@ def switch_slot(
                 raise SwitchFailed(f"{failed} archival upload(s) failed; nothing switched")
         else:
             say(f"pushing saves to slot {slots.label(plan.current)}")
-            result.pushed = sync_roms(session, client, layout, adapters, [rom.id], remote=remote)
+            result.pushed = request_sync(session, client, layout, adapters,
+                                         SyncRequest([rom.id], f"slot switch: push before {slots.label(target)}"),
+                                         remote=remote)
             if result.pushed.failed or rom.id in result.pushed.unresolved:
                 raise SwitchFailed(f"pushing {name}'s saves failed; nothing switched")
 
@@ -260,7 +301,9 @@ def switch_slot(
 
         # 4. Pull what the slot has (restore: also saves this device synced before, under it).
         if not new:
-            result.pulled = sync_roms(session, client, layout, adapters, [rom.id], restore=True, remote=remote)
+            result.pulled = request_sync(session, client, layout, adapters,
+                                         SyncRequest([rom.id], f"slot switch to {slots.label(target)}", restore=True),
+                                         remote=remote)
         return result
 
 

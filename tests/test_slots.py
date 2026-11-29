@@ -8,7 +8,7 @@ from romm_shelf import slots
 from romm_shelf.adapters import load_adapters
 from romm_shelf.auth import Session
 from romm_shelf.romm import NegotiateResponse, ServerState, SyncOperation
-from romm_shelf.service import switch_slot, sync_roms
+from romm_shelf.service import SyncRequest, request_sync, switch_slot
 
 DEV = "dev"
 WIZ = 1006
@@ -160,7 +160,7 @@ SESSION = Session(url="http://romm", token="t", device_id=DEV)
 
 def test_sync_sends_saves_under_the_slot_in_use(layout, remote):
     client = Client([row(1, "battery", untracked=True), row(2, "@kid/battery")])
-    sync_roms(SESSION, client, layout, load_adapters(), [WIZ], plan_only=True, states=False, remote=remote)
+    request_sync(SESSION, client, layout, load_adapters(), SyncRequest([WIZ], "test", mode='plan', states=False), remote=remote)
     [save] = client.payloads[0].saves
     assert save.slot == "@kid/battery"
 
@@ -169,14 +169,14 @@ def test_sync_ignores_other_slots_downloads(layout, remote):
     client = Client([row(2, "@kid/battery")])  # made by another device; this one is on default
     client.ops = [SyncOperation(action="download", rom_id=WIZ, save_id=2, file_name="2.srm", slot="@kid/battery",
                                 emulator="retroarch", reason="Save exists on server but not on client")]
-    result = sync_roms(SESSION, client, layout, load_adapters(), [WIZ], plan_only=True, states=False, remote=remote)
+    result = request_sync(SESSION, client, layout, load_adapters(), SyncRequest([WIZ], "test", mode='plan', states=False), remote=remote)
     assert result.steps == []
     assert client.payloads[0].saves[0].slot == "battery"
 
 
 def test_unknown_slot_leaves_the_game_alone(layout, remote):
     client = Client([row(1, "battery", untracked=True), row(2, "@kid/battery"), row(4, "@speedrun/battery")])
-    result = sync_roms(SESSION, client, layout, load_adapters(), [WIZ], plan_only=True, states=False, remote=remote)
+    result = request_sync(SESSION, client, layout, load_adapters(), SyncRequest([WIZ], "test", mode='plan', states=False), remote=remote)
     assert result.unresolved == {WIZ: ["kid", "speedrun"]}
     assert client.payloads[0].saves == [] and WIZ not in (client.payloads[0].rom_ids or [])
 
@@ -217,16 +217,16 @@ def test_new_slot_copies_the_saves_here(layout, remote):
 
 
 def test_the_slot_mark_is_a_step_in_the_plan(layout, remote):
-    ""#12f59c6: a RomM write the sync makes must show in the plan before it happens."""
+    """A RomM write the sync makes must show in the plan before it happens (#12f59c6)."""
     client = Client([row(1, "battery", untracked=False), row(2, "@kid/battery", untracked=True),
                      row(3, "@kid/battery", at="2026-11-02T10:00:00+00:00")])
-    planned = sync_roms(SESSION, client, layout, load_adapters(), [WIZ], plan_only=True, states=False,
-                        remote=remote)
+    planned = request_sync(SESSION, client, layout, load_adapters(),
+                           SyncRequest([WIZ], "test", mode="plan", states=False), remote=remote)
     marks = [(s.action, s.save_row) for s in planned.steps if s.action in ("track", "untrack")]
     assert marks == [("untrack", 3)]  # this device is on default; its kid-slot mark moves to that slot's newest
     assert any("untrack" in s.describe() for s in planned.steps)  # --plan prints it
     assert client.untracked == []  # a plan writes nothing, not even a mark
-    sync_roms(SESSION, client, layout, load_adapters(), [WIZ], states=False, remote=remote)
+    request_sync(SESSION, client, layout, load_adapters(), SyncRequest([WIZ], "test", states=False), remote=remote)
     assert client.untracked == [3]  # running the plan is what sends it
 
 
