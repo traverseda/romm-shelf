@@ -174,6 +174,7 @@ of these answered first. Each line gives what changes if you answer it.
   so that command cannot succeed on the Deck. Options: publish the `tools` pack the AppImage used to
   carry (static `squashfuse`, `squashfuse_ll`, `bwrap`, `unsquashfs`, `fusermount3`), or change the
   message to name what is really available. Card #d2fc1eb.
+- [x] **Stale download part files are empty.** Checked 2026-11-29: `roms/linux/.Tears of the Kingdom (Recomp).zip.romm-shelf-part` and `.The Wind Waker HD (Recomp).squashfs.romm-shelf-part` are both 0 bytes, left by interrupted installs. They cost no space; nothing to clean before the trip.
 - [ ] **Deploy tonight's commits to the Deck, or stay on 0.3.5 while traveling.** Commits `4d26c80`
   (launch logging, D-Bus game service), `3a29fbc`, `e5c33d7` and `2203fc4` are pushed to `nix-flake`
   but not released, so the Deck does not run them. Nothing here is needed for BotW offline play,
