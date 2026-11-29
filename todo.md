@@ -181,17 +181,24 @@ of these answered first. Each line gives what changes if you answer it.
   give it the tools.
 - [x] **On the road, launch BotW from Game Mode, not the UI's Play.** Checked 2026-11-29: the UI's Play runs `romm-shelf play` from the uv wheel, whose `proton.tool("squashfuse_ll")` raises "squashfuse_ll isn't on PATH", so a packaged game returns 409 there; Steam's shortcut runs the AppImage and reaches the game offline in about 6 s. Game Mode also gives Steam Input, which a direct launch does not (#2551825).
 - [x] **On the Deck, 13 of 25 romm-shelf shortcuts cannot launch today; use BotW's native entry.** Measured 2026-11-29: packs installed are dolphin `2609a`, pcsx2 `2.8.2`, retroarch `1.22.2`, so the 3 squashfs and 9 dolphin shortcuts work offline (`play 9 --plan` reaches a bwrap plan with RomM unreachable). The eden, mesen, mupen64plus-next, swanstation and portmaster shortcuts have no pack: `play 1524 --plan` answers "no bundled emulators ... Install it with `romm-shelf packs install eden`", and there is no fallback to RetroDECK's flatpak Eden. For the trip play **Breath of the Wild - native** (ROM 3001). Installing the missing packs needs wifi, so nothing was downloaded.
-- [ ] **Ship a `tools` pack, or stop promising one.** The missing-helper message says
-  "`romm-shelf packs install tools` provides it", but `packs list --remote` publishes
-  `azahar cemu dolphin eden pcsx2 ppsspp proton retroarch rpcs3 steam-runtime` and no `tools` pack,
-  so that command cannot succeed on the Deck. Options: publish the `tools` pack the AppImage used to
-  carry (static `squashfuse`, `squashfuse_ll`, `bwrap`, `unsquashfs`, `fusermount3`), or change the
-  message to name what is really available. Card #d2fc1eb.
+- [ ] **Ship a `tools` pack, or stop promising one - resolved by cutting a release.** The missing-helper
+  message says "`romm-shelf packs install tools` provides it", and today `packs list --remote` publishes
+  `azahar cemu dolphin eden pcsx2 ppsspp proton retroarch rpcs3 steam-runtime` with no `tools`, so the
+  command cannot succeed on the Deck. Measured 2026-11-29, this is a publication gap rather than a missing
+  feature: `packaging/packs.nix:10` already lists `tools` in its eleven names, `nix build --dry-run .#pack-tools`
+  evaluates (static musl xz, zlib, zstd), and `scripts/lib.sh:19` puts `tools` in `PACK_NAMES_DEFAULT`, which
+  `scripts/release.sh` -> `build-packs.sh` -> `publish-packs.sh` all iterate. The published index for the newest
+  release has no `tools` because v0.3.5 was tagged 2026-11-13 18:24 while the `tools` entry landed in `f197a61`
+  at 2026-11-13 23:04, four hours later. So the next release publishes it and the message becomes true; nothing
+  to write. What stays your call is whether to cut that release now (it also carries tonight's launch and sync
+  work), and the separate trust question about signing `latest.json`. Card #d2fc1eb.
 - [x] **Stale download part files are empty.** Checked 2026-11-29: `roms/linux/.Tears of the Kingdom (Recomp).zip.romm-shelf-part` and `.The Wind Waker HD (Recomp).squashfs.romm-shelf-part` are both 0 bytes, left by interrupted installs. They cost no space; nothing to clean before the trip.
 - [ ] **Deploy tonight's commits to the Deck, or stay on 0.3.5 while traveling.** Commits `4d26c80`
   (launch logging, D-Bus game service), `3a29fbc`, `e5c33d7` and `2203fc4` are pushed to `nix-flake`
   but not released, so the Deck does not run them. Nothing here is needed for BotW offline play,
-  which is verified on 0.3.5. If you want the logging before the trip, the plan is: build the wheel
+  which is verified on 0.3.5. A tagged release is the cheaper route if you want it: cut the tag, let CI publish,
+  then `romm-shelf update` on the Deck, and the same tag publishes the `tools` pack for the first time. Otherwise
+  the plan is: build the wheel
   (`uv build --wheel`), copy it to the Deck, `uv tool install --force <wheel>`, restart
   `systemctl --user restart romm-shelf`, and check `romm-shelf play 3001 --plan`. Roll back by
   reinstalling the 0.3.5 wheel. Say the word and I will do it; I did not touch either install
