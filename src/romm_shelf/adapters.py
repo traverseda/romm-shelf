@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from loguru import logger
 
@@ -115,11 +115,13 @@ class Adapter(Protocol):
         ...
 
 
+@runtime_checkable
 class SaveFirstAdapter(Adapter, Protocol):
     """An adapter that finds saves on disk and pairs them with RomM ROMs by game ID.
 
     It finds saves of games that are no longer installed (design.md § Finding saves
-    from the save side). saves_for still covers what needs the installed ROM.
+    from the save side). saves_for still covers what needs the installed ROM. Both members go together:
+    ask `isinstance(adapter, SaveFirstAdapter)` rather than probing one attribute name (#60fed1c).
     """
 
     def discover(self, remote: list[Rom], layout: RetroDeckLayout,

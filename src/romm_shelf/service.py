@@ -12,7 +12,7 @@ from typing import Literal
 from loguru import logger
 
 from romm_shelf import games, slots
-from romm_shelf.adapters import Adapter, DiscReader, LocalSave
+from romm_shelf.adapters import Adapter, DiscReader, LocalSave, SaveFirstAdapter
 from romm_shelf.auth import Session
 from romm_shelf.execute import Gate, Step, _root_for, backup, plan_marks, plan_saves, plan_states, run
 from romm_shelf.layout import RetroDeckLayout
@@ -144,7 +144,7 @@ class SyncService:
 
             def restore_to(op, adapter) -> Path | None:
                 # A save RomM has for a game that isn't installed here: save-first adapters know where it goes.
-                if not hasattr(adapter, "restore_path") or op.rom_id not in roms_by_id:
+                if not isinstance(adapter, SaveFirstAdapter) or op.rom_id not in roms_by_id:
                     return None
                 return adapter.restore_path(roms_by_id[op.rom_id], self.layout, reader, slots.key(op.slot))
 

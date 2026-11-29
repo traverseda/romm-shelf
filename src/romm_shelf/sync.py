@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from romm_shelf.adapters import Adapter, DiscReader, LocalSave
+from romm_shelf.adapters import Adapter, DiscReader, LocalSave, SaveFirstAdapter
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom
 from romm_shelf.romm import NegotiatePayload, Rom
@@ -46,7 +46,7 @@ def inventory(
     if remote is not None:
         reader = reader or DiscReader(None, {r.id: l for l, r in matched})
         for adapter in adapters:
-            if hasattr(adapter, "discover"):
+            if isinstance(adapter, SaveFirstAdapter):
                 paired, unmatched = adapter.discover(remote, layout, reader)
                 for rom, save in paired:
                     add(rom, save)
