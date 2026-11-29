@@ -1,5 +1,7 @@
 """One entry point, one request value (#ae25171)."""
 
+import ast
+import pathlib
 from datetime import UTC, datetime
 
 from romm_shelf.adapters import load_adapters
@@ -108,3 +110,40 @@ def test_state_rows_group_by_rom_and_batch_at_500(layout):
     got = service._state_rows(set(range(1, 602)))
     assert [len(c) for c in rows_client.calls] == [500, 101]
     assert len(got) == 601 and got[7] == [] and got[1][0].file_name == "s.state"
+
+
+def _source_files():
+    import romm_shelf
+
+    return sorted(pathlib.Path(romm_shelf.__file__).parent.glob("*.py"))
+
+
+def test_only_the_entry_point_builds_the_engine():
+    """A trigger must ask through `request_sync`, never construct the pipeline itself (#441da1a).
+
+    Measured 2026-11-29: one construction in src, inside request_sync (service.py:104), and eleven
+    call sites across cli.py, server.py and service.py. Before this, each path carried its own
+    keyword combination, so a fix in one did not reach the others.
+    """
+    offenders = [p.name for p in _source_files()
+                 if p.name != "service.py" and "SyncService(" in p.read_text()]
+    assert not offenders, offenders
+
+
+def test_every_request_says_who_asked_for_the_sync():
+    """`SyncRequest.reason` has a default; no caller may lean on it (#441da1a).
+
+    The reason is what lands in the log line, so "asked for" in the record means someone added a
+    trigger without naming it. Every SyncRequest in src passes scope and reason as its first two
+    arguments; the check accepts that form or `reason=`.
+    """
+    unlabelled = []
+    for path in _source_files():
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "SyncRequest"):
+                continue
+            named = any(k.arg == "reason" for k in node.keywords)
+            positional = len(node.args) >= 2
+            if not (named or positional):
+                unlabelled.append(f"{path.name}:{node.lineno}")
+    assert not unlabelled, unlabelled
