@@ -17,7 +17,7 @@ from romm_shelf.auth import Session
 from romm_shelf.execute import Gate, Step, _root_for, backup, plan_marks, plan_saves, plan_states, run
 from romm_shelf.layout import RetroDeckLayout
 from romm_shelf.library import LocalRom, match, remember, scan_local
-from romm_shelf.romm import Rom, RommClient
+from romm_shelf.romm import Rom, RommClient, ServerState
 from romm_shelf.sync import LocalInventory, inventory, negotiate_payload
 
 # Two syncs touching the same files at once (a hook firing during a manual
@@ -25,6 +25,7 @@ from romm_shelf.sync import LocalInventory, inventory, negotiate_payload
 # switch holds it across the syncs it runs.
 SYNC_LOCK = RLock()
 NEGOTIATE_BATCH = 500
+STATES_BATCH = 500  # RomM's maxItems for rom_ids on GET /api/states
 
 
 @dataclass
@@ -216,18 +217,31 @@ class SyncService:
                 states: bool) -> list[Step]:
         """Plan save states, which sit outside RomM's sync sessions.
 
-        Asking the server about a game's states is one request each (#1a72f3e), so a full sync only
-        checks ROMs that have local states; a targeted sync (a hook, or --rom) also looks for
-        states to pull."""
+        A full sync only checks ROMs that have local states; a targeted sync (a hook, or --rom)
+        also looks for states to pull. The check is one request per batch of at most 500 ROMs
+        rather than one per game (#be4ae70)."""
         if not states:
             return []
         with_local = {r.id for r, _ in inv.states}
         check = with_local if ids is None else with_local | (set(locals_by_id) - set(unresolved))
-        server = {rid: self.client.states(rid) for rid in check}
+        server = self._state_rows(check)
         missing = {rid: locals_by_id[rid] for rid in check - with_local}
         roms = {r.id: r for _, r in matched}
         return plan_states(inv, server, self.session.device_id, missing=missing, roms=roms,
                            adapters=self.by_emulator, layout=self.layout, slot_of=slot_of)
+
+    def _state_rows(self, ids: set[int]) -> dict[int, list[ServerState]]:
+        """The server's states for these ROMs, grouped by ROM.
+
+        RomM takes at most 500 `rom_ids` per request (docs/reference/romm-openapi-5.4.1.json), so a
+        big library is a few requests, never one per game (#be4ae70): the Deck's 35 local states
+        used to cost 35 calls."""
+        rows: dict[int, list[ServerState]] = {}
+        ordered = sorted(ids)
+        for i in range(0, max(len(ordered), 1), STATES_BATCH):
+            for s in self.client.states_for(ordered[i:i + STATES_BATCH]):
+                rows.setdefault(s.rom_id, []).append(s)
+        return {rid: rows.get(rid, []) for rid in ids}
 
 
 @dataclass

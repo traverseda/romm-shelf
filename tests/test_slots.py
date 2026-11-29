@@ -120,6 +120,9 @@ class Client:
     def complete_session(self, session_id, **kw):
         pass
 
+    def states_for(self, rom_ids):
+        return []
+
     def states(self, rom_id):
         return self.states_.get(rom_id, [])
 

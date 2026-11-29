@@ -6,7 +6,7 @@ are ignored. The full spec is in docs/reference/.
 
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -395,7 +395,13 @@ class RommClient:
         return r
 
     def states(self, rom_id: int) -> list[ServerState]:
-        return [ServerState.model_validate(s) for s in self._get("/states", rom_id=rom_id)]
+        return self.states_for([rom_id])
+
+    def states_for(self, rom_ids: Sequence[int]) -> list[ServerState]:
+        """One request for up to 500 ROMs' states: GET /api/states takes repeated `rom_ids`
+        (RomM 5.4.1). A sync used to ask once per game, which is one request per game with a
+        local state (#be4ae70)."""
+        return [ServerState.model_validate(s) for s in self._get("/states", rom_ids=list(rom_ids))]
 
     def upload_state(self, rom_id: int, path: Path, *, emulator: str) -> ServerState:
         with path.open("rb") as f:
