@@ -6,6 +6,7 @@ import typer
 
 from romm_shelf import cli, library
 from romm_shelf.library import match, scan_local
+from romm_shelf.server import create_app
 
 
 class Down:
@@ -89,3 +90,32 @@ def test_a_ui_view_that_needs_romm_says_why(monkeypatch, settings):
 def test_a_view_that_needs_nothing_still_answers_with_romm_down(monkeypatch, settings):
     """Activity is local, so the kiosk still has something to show offline."""
     assert _ui_with_romm_down(monkeypatch, settings).get("/api/activity").status_code == 200
+
+
+def _ui_unreachable(settings):
+    """The UI's server as it runs on the road: a credentials file naming a server nothing answers."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    settings.credentials_path.write_text(
+        json.dumps({"url": "http://127.0.0.1:9", "token": "t", "device_id": "d"}))
+    return TestClient(create_app(settings, ui=True, background=False), raise_server_exceptions=False)
+
+
+VIEWS = ["/api/library", "/api/rom/3001", "/api/rom/3001/slots", "/api/rom/3001/extras/cover",
+         "/api/cover/3001", "/api/bios", "/api/sync-status", "/api/stamp", "/api/activity"]
+
+
+def test_no_view_fails_as_a_500_when_romm_is_down(settings):
+    """Every GET view answers from local state or names the reason; none crashes (#4671773).
+
+    Audited by hand 2026-11-29: before 86c7ab2, /api/library and /api/rom/{id} raised
+    httpx.ConnectError out of the route and came back 500 with no reason for the kiosk to show.
+    """
+    client = _ui_unreachable(settings)
+    for path in VIEWS:
+        answer = client.get(path)
+        assert answer.status_code in (200, 503), f"{path}: {answer.status_code} {answer.text[:120]}"
+        if answer.status_code == 503:
+            assert "RomM is unreachable" in answer.json()["detail"], path
