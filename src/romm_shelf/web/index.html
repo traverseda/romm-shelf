@@ -818,8 +818,18 @@ const app = createApp({
     }
 
     async function reload() {  // re-read the library (status badges) and the open game's details
-      lib.value = await (await fetch("/api/library")).json();
-      if (detail.value) detail.value = await (await fetch(`/api/rom/${detail.value.id}`)).json();
+      // RomM may be unreachable; keep the rows already on screen and say why the refresh failed,
+      // rather than replacing them with the error body.
+      const res = await fetch("/api/library");
+      if (res.ok) lib.value = await res.json();
+      else {
+        const body = await res.json().catch(() => ({}));
+        error.value = apiError(body, res);
+        return;
+      }
+      if (!detail.value) return;
+      const d = await fetch(`/api/rom/${detail.value.id}`);
+      if (d.ok) detail.value = await d.json();
     }
 
     async function install() {
@@ -1213,9 +1223,13 @@ const app = createApp({
       loading.value = true; error.value = null;
       try {
         const res = await fetch(`/api/library${refresh ? "?refresh=true" : ""}`);
-        if (!res.ok) throw new Error(`library: HTTP ${res.status}`);
+        if (!res.ok) {
+          // Name what the server said ("RomM is unreachable: ..."), not just the status (#4671773).
+          const body = await res.json().catch(() => ({}));
+          throw new Error(apiError(body, res));
+        }
         applyLibrary(await res.json());
-      } catch (e) { error.value = String(e); }
+      } catch (e) { error.value = e instanceof Error ? e.message : String(e); }
       loading.value = false;
       loadSyncStatus(refresh);
       await nextTick();
