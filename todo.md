@@ -178,7 +178,16 @@ line gives what changes if you answer it.
 
 ## Deck, before the 2026-11-29 trip (no wifi on the road)
 
-### Morning checklist (state measured 2026-11-29 04:20, Deck untouched since)
+### Morning checklist (state re-measured on the Deck at 06:35; nothing written to it after 02:08)
+
+Battery `fully-charged` at 96 %, user unit `romm-shelf` active, launch index present with 26 entries, the
+BotW Recomp archive intact at 14,708,383,744 bytes. Slot 0's `game_data.sav` is still
+`4001f1fae135478c4836432b38c5ae0c`, the bytes RomM row 170 holds, and slots 0-5 plus `option.sav`,
+`pict_book`, `tracker` and `album` are all in place. Both save backups sit on the Deck:
+`~/botw-eden-save-before-reinstall-20261128-2326.tar.gz` and
+`~/botw-recomp-save-before-copy-20261128-2352.tar.gz`. No game, mount or squashfuse process from the
+investigation is left; what runs is the uv-wheel `serve` daemon (pid 1599), the two RetroDECK gyro
+helpers (pids 1598, 1620) and Steam's own pressure-vessel bwrap.
 
 Battery `fully-charged` at 96 %, user unit `romm-shelf` active, launch index holds 26 entries, the BotW
 Recomp archive is intact at 14,708,383,744 bytes, `/home` has 125G free. The only romm-shelf inhibitor is
