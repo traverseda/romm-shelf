@@ -119,3 +119,25 @@ def test_no_view_fails_as_a_500_when_romm_is_down(settings):
         assert answer.status_code in (200, 503), f"{path}: {answer.status_code} {answer.text[:120]}"
         if answer.status_code == 503:
             assert "RomM is unreachable" in answer.json()["detail"], path
+
+
+def test_the_sync_button_names_the_reason_when_romm_is_down(settings):
+    """`Sync now` in the UI with no wifi: a stated reason, and no job left running (#4671773).
+
+    Measured 2026-11-29: 503 in 0.02 s naming "RomM is unreachable". An earlier probe looked like
+    a stuck job because it used this machine's real login (settings.credentials_path is not
+    XDG-relative) and simply took ten seconds to fetch the library.
+    """
+    client = _ui_unreachable(settings)
+    answer = client.post("/api/sync", json={})
+    assert answer.status_code == 503
+    assert "RomM is unreachable" in answer.json()["detail"]
+    left_running = [j for j in client.get("/api/activity").json() if j["status"] == "running"]
+    assert not left_running, left_running
+
+
+def test_install_names_the_reason_when_romm_is_down(settings):
+    """An install needs RomM: the answer says so instead of failing as a 500."""
+    answer = _ui_unreachable(settings).post("/api/rom/3001/install", json={})
+    assert answer.status_code == 503
+    assert "RomM is unreachable" in answer.json()["detail"]
