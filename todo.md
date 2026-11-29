@@ -178,54 +178,57 @@ line gives what changes if you answer it.
 
 ## Deck, before the 2026-11-29 trip (no wifi on the road)
 
-### Morning checklist (state re-measured on the Deck at 06:35; nothing written to it after 02:08)
-
-Battery `fully-charged` at 96 %, user unit `romm-shelf` active, launch index present with 26 entries, the
-BotW Recomp archive intact at 14,708,383,744 bytes. Slot 0's `game_data.sav` is still
-`4001f1fae135478c4836432b38c5ae0c`, the bytes RomM row 170 holds, and slots 0-5 plus `option.sav`,
-`pict_book`, `tracker` and `album` are all in place. Both save backups sit on the Deck:
-`~/botw-eden-save-before-reinstall-20261128-2326.tar.gz` and
-`~/botw-recomp-save-before-copy-20261128-2352.tar.gz`. No game, mount or squashfuse process from the
-investigation is left; what runs is the uv-wheel `serve` daemon (pid 1599), the two RetroDECK gyro
-helpers (pids 1598, 1620) and Steam's own pressure-vessel bwrap.
+### Morning checklist (state re-measured on the Deck at 09:40; saves were restored at 09:39)
 
 Battery `fully-charged` at 96 %, user unit `romm-shelf` active, launch index holds 26 entries, the BotW
 Recomp archive is intact at 14,708,383,744 bytes, `/home` has 125G free. The only romm-shelf inhibitor is
 `shutdown:sleep ... delay`, so closing the lid suspends after at most the 5 s delay: fine in a bag.
+Slot 0's `game_data.sav` is now `af454e62564ca2b19f61ebb1e9bf82f3`: RomM row **158**,
+`save [2026-11-14_02-58-19].zip`, which is 2026-11-13 22:58:19 Deck local time - the save you asked for.
+Row 158 is newest again on RomM (`updated_at 2026-11-29T13:39:57+00:00`, content_hash `1d2cce28…`), and
+`sync --rom 3001 --plan` prints `# nothing to do`, so reconnecting wifi cannot pull the newer Eden bytes
+back over it. Three save backups sit on the Deck:
+`~/botw-eden-save-before-reinstall-20261128-2326.tar.gz`,
+`~/botw-recomp-save-before-copy-20261128-2352.tar.gz` (the overlay as it was before the Eden copy) and
+`~/botw-recomp-save-before-restore-row158-20261129-0939.tar.gz` (what row 170 held, 55 entries).
 
-1. BotW needs no work. In Game Mode launch **Breath of the Wild - native** (ROM 3001). It was verified
-   offline on the installed 0.3.5 build, reaching the game in about 6 s from a cold start.
-2. Do not use the UI's Play for a packaged game on this build: it runs the uv wheel, which has no
-   `squashfuse_ll`, so the launch fails with that name (measured 02:08). Same game, same command, works
-   from the Steam shortcut because the AppImage carries the helper. See #d2fc1eb below for the fix.
-3. Prove the state in about 30 s without starting anything, over ssh or a terminal:
+1. In Game Mode launch **The Legend of Zelda: Breath of the Wild** (ROM 3001). It was verified offline on
+   the installed 0.3.5 build, reaching the game in about 6 s from a cold start.
+2. Do **not** launch **Breath of the Wild (Recomp)**. That is a hand-made entry from 2026-11-07
+   (`~/.local/share/applications/botw-recomp.desktop` -> `~/Games/botw-recomp-play.sh`,
+   `SAVAGEWIND_SAVE_DIR=/home/deck/Games/botw-recomp-save`) whose `save_0` is a symlink into Eden's title
+   directory. It plays the Nov-21 Eden save, not the one restored above - that is what looked like lost
+   progress. Retiring that entry, its script and its Steam shortcut is your call (#96cbaf5).
+3. The mount tools are now installed on the Deck: `packs.installed()` lists `tools`, and the uv wheel the
+   service and PATH use resolves `packs.tools_dir()`. Run either binary and both plan cleanly:
 
-       ~/Applications/romm-shelf.AppImage play 3001 --plan      # prints the bwrap overlay plan
-       md5sum ~/.local/share/romm-shelf/overlays/linux/'Breath of the Wild (Recomp)'/upper/save/save_0/0/game_data.sav
-                                                                # 4001f1fae135478c4836432b38c5ae0c
+       ~/.local/share/uv/tools/romm-shelf/bin/romm-shelf play 3001 --plan
+       ~/Applications/romm-shelf.AppImage play 3001 --plan
 
-   Both lines were run at 04:35 on the Deck, not from memory. The plan ends with
-   `/tmp/.mount_romm-sjaadad/bin/bwrap ... Savage_Wind-0.4.1-alpha.4-x86_64.AppImage` - the helper comes
-   from the AppImage itself - and `sync --rom 3001 --plan` prints `# nothing to do`. The md5 above is what
-   the file holds now, and it matches RomM row 170, so returning wifi cannot overwrite these saves.
+   Both were run at 09:37-09:41. The wheel's plan runs
+   `…/packs/nix/store/f4qr…-romm-shelf-emulators-tools/tools/bin/bwrap … Savage_Wind-0.4.1-alpha.4-x86_64.AppImage`;
+   the AppImage's plan runs its own bundled `/tmp/.mount_romm-spnFeMA/bin/bwrap`. Either way the game is
+   reachable now. Before 09:37 the wheel died with `squashfuse_ll isn't on PATH`, and clicking the shortcut in Game Mode at
+   09:33 hit exactly that - Steam runs the uv wheel, not the `.desktop` file's AppImage line (#3957bbf).
+   The pack got there by hand (scp of `nix build .#pack-tools` plus `packs.extract_layer` per layer); a
+   release tag is what makes `romm-shelf packs install tools` able to fetch it (#d2fc1eb).
+4. The restore that was pending at 06:35 is done, and it is the reason the md5 above changed:
 
-   One thing not to misread: a play plan also prints `push saves of The Legend of Zelda: Breath of the Wild`
-   at the end. That is the push the launch schedules after the game exits; it is not evidence that files
-   differ today. `sync --rom 3001 --plan` is the command that answers that question.
-4. If the in-game check for horse armour and the Ancient Saddle comes out wrong, say so before anything
-   is restored. One verified rollback exists, not run:
+       GET /saves/158/content            # RommClient.download_save(158, device_id=…, session_id=None)
+       unzip into …/overlays/linux/'Breath of the Wild (Recomp)'/upper/save, then touch the files
+       romm-shelf sync --rom 3001        # "upload 3001 save (Client save is newer than last sync)"
 
-       tar xzf ~/botw-recomp-save-before-copy-20261128-2352.tar.gz -C \
-         ~/.local/share/romm-shelf/overlays/linux/'Breath of the Wild (Recomp)'/upper/save
-
-   `tar tzf` shows 55 entries rooted at the save directory. Card #d40ee42 stays open until you look.
+   Writing the older bytes with a fresh mtime is what let RomM's clock rule take them as newest. There is no
+   command for this yet: #b497e3b asks for `saves history` and `saves use-revision`. Check horse armour and
+   the Ancient Saddle in game; if they are there, #d40ee42 closes.
 5. Install no pack and deploy nothing before wifi. 13 of the 25 shortcuts have no emulator pack, and
    downloading one on battery over a phone hotspot is your call, not mine. Tonight's pushed commits
    (`4d26c80` `3a29fbc` `e5c33d7` `2203fc4` `cef21ae` `e1ed173` `b8b7f43` `9356885` `86c7ab2` `7627c09`
    `970e11e` `d6f96a3` `4c1e853` `7444eab` `d1ae345`) change no code the Deck runs; BotW play is verified
    without them. A release tag would put them and the `tools` pack on the Deck with `romm-shelf update`.
-6. Saves stay local all trip. RomM was unreachable in every check, so nothing depends on it: expect no
-   sync traffic until wifi returns, then one sync uploads what changed while away.
+6. Saves stay local all trip. RomM was unreachable in every launch check, so nothing depends on it: expect
+   no sync traffic until wifi returns, then one sync uploads what changed while away - into the same slot,
+   as a new revision, never over row 158.
 
 
 - [x] **BotW offline play works.** Checked 2026-11-29 on the Deck with RomM made unreachable
@@ -236,7 +239,11 @@ Recomp archive is intact at 14,708,383,744 bytes, `/home` has 125G free. The onl
   stopping left no mounts or processes. BotW's Steam shortcut exists (`rom_id 3001`, appid
   3375966583), so Game Mode supplies Steam Input. Saves uploaded on the next sync after wifi: RomM
   row 170 holds the six current Recomp saves, md5-identical to Eden's newest slots.
-- [ ] **Two installs on the Deck, and only one has the mount tools.** Measured 2026-11-29: Steam's
+- [ ] **Two installs on the Deck, and only one had the mount tools** - fixed by hand at 09:37 on
+  2026-11-29 by installing the `tools` pack into `~/.local/share/romm-shelf/packs`, which makes
+  `packs.tools_dir()` resolve for both. The decision below still stands; see #d2fc1eb and the launch-path
+  problem in #3957bbf, where Steam turned out to exec the uv wheel even though the `.desktop` names the
+  AppImage. Measured 2026-11-29: Steam's
   24 romm-shelf shortcuts exec `~/Applications/romm-shelf.AppImage` (0.3.5, 2026-11-13), which
   carries its own `squashfuse_ll` and `bwrap`; the systemd user unit and PATH run the uv wheel at
   `~/.local/share/uv/tools/romm-shelf/bin/romm-shelf`, where those two helpers are absent and SteamOS
